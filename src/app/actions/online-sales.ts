@@ -880,6 +880,7 @@ export async function sendDailyProductionCutAction(params: {
   targetDate?: string
   targetEmail?: string
   ccEmail?: string
+  force?: boolean
 } = {}) {
   try {
     const { sendDailyProductionCutSchedule } = await import("@/lib/email")

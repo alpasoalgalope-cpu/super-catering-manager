@@ -979,8 +979,8 @@ export function generateFirstCutProductionHtml(data: FirstCutItemSummary): strin
 export async function sendFirstCutProductionEmail({
   eventId,
   eventDate,
-  targetEmail = "fschottenfeld@gmail.com",
-  ccEmail,
+  targetEmail = "graciel.ch@gmail.com",
+  ccEmail = "fschottenfeld@gmail.com",
   dryRun = false
 }: {
   eventId?: string
@@ -1580,14 +1580,19 @@ export function generateNoOrderProductionHtml(params: {
   `
 }
 
+export const DEFAULT_PRODUCTION_EMAIL = "graciel.ch@gmail.com"
+export const DEFAULT_ADMIN_EMAIL = "fschottenfeld@gmail.com"
+
 export async function sendConsolidatedProductionCutEmail({
   targetDate,
-  targetEmail = "fschottenfeld@gmail.com",
+  targetEmail = DEFAULT_PRODUCTION_EMAIL,
+  ccEmail = DEFAULT_ADMIN_EMAIL,
   dryRun = false,
   force = false
 }: {
   targetDate?: string
   targetEmail?: string
+  ccEmail?: string
   dryRun?: boolean
   force?: boolean
 } = {}) {
@@ -1677,10 +1682,14 @@ export async function sendConsolidatedProductionCutEmail({
       console.log(`[sendConsolidatedProductionCutEmail] Sin eventos cargados para ${serviceDateStr}. Enviando correo 'Sin pedido'.`)
       const html = generateNoOrderProductionHtml({ serviceDateFormatted: formattedDate })
       const subject = `ORDEN DE PRODUCCIÓN CONSOLIDADA — PRIMER CORTE — SIN PEDIDO — ${formattedDate}`
-      const fromAddress = resolveSender()
+      const toRecipients = [targetEmail.trim()]
+      const cleanCc = ccEmail && ccEmail.trim().toLowerCase() !== targetEmail.trim().toLowerCase()
+        ? [ccEmail.trim()]
+        : undefined
 
       const sendRes = await sendEmail({
-        to: [targetEmail],
+        to: toRecipients,
+        cc: cleanCc,
         subject,
         html,
         from: fromAddress,
@@ -2137,10 +2146,16 @@ export async function sendConsolidatedProductionCutEmail({
       }
     }
 
-    // Enviar correo CONSOLIDADO ÚNICO a Fernando (fschottenfeld@gmail.com)
+    // Enviar correo CONSOLIDADO ÚNICO a Graciela (graciel.ch@gmail.com) con copia a Fernando (fschottenfeld@gmail.com)
     const fromAddress = resolveSender()
+    const toRecipients = [targetEmail.trim()]
+    const cleanCc = ccEmail && ccEmail.trim().toLowerCase() !== targetEmail.trim().toLowerCase()
+      ? [ccEmail.trim()]
+      : undefined
+
     const sendResult = await sendEmail({
-      to: [targetEmail],
+      to: toRecipients,
+      cc: cleanCc,
       subject,
       html,
       from: fromAddress,
@@ -2185,10 +2200,14 @@ export async function sendDailyProductionCutSchedule(params: {
   dryRun?: boolean
   force?: boolean
 } = {}) {
-  // Delega en el generador consolidado único para enviar 1 solo correo por fecha a Fernando
+  // Envío programado diario oficial (Cron de Netlify / manual) a Graciela con copia a Fernando
+  const isCustomTarget = !!params.targetEmail && params.targetEmail.trim().toLowerCase() !== DEFAULT_PRODUCTION_EMAIL.toLowerCase()
+  const defaultCc = isCustomTarget ? undefined : DEFAULT_ADMIN_EMAIL
+
   return sendConsolidatedProductionCutEmail({
     targetDate: params.targetDate,
-    targetEmail: params.targetEmail || "fschottenfeld@gmail.com",
+    targetEmail: params.targetEmail || DEFAULT_PRODUCTION_EMAIL,
+    ccEmail: params.ccEmail !== undefined ? params.ccEmail : defaultCc,
     dryRun: params.dryRun,
     force: params.force
   })
