@@ -892,3 +892,217 @@ export async function sendDailyProductionCutAction(params: {
   }
 }
 
+export interface ProductionCutStatusData {
+  targetDate: string
+  targetDateFormatted: string
+  currentTimeArg: string
+  isPastCronTime: boolean
+  status: 'SENT_OK' | 'PENDING' | 'OVERDUE_NOT_RUN' | 'FAILED'
+  lastLog?: {
+    id?: string
+    triggered_at?: string
+    status?: string
+    total_viandas?: number
+    recipient?: string
+    resend_email_id?: string | null
+    error_message?: string | null
+  } | null
+  preview: {
+    hasEvents: boolean
+    shows: string
+    venues: string
+    grandTotal: number
+    grandTrad: number
+    tradCiabatta: number
+    tradPbt: number
+    grandVeg: number
+    vegCiabatta: number
+    vegPbt: number
+    grandSintacc: number
+    grandVegan: number
+    grandWater: number
+  }
+}
+
+export async function getTomorrowProductionCutStatusAction(): Promise<{
+  success: boolean
+  data?: ProductionCutStatusData
+  error?: string
+}> {
+  try {
+    const { sendConsolidatedProductionCutEmail } = await import("@/lib/email")
+    const { createClient } = await import("@supabase/supabase-js")
+
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || ""
+    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ""
+    const supabase = createClient(supabaseUrl, supabaseKey)
+
+    // 1. Resolver fechas en America/Argentina/Buenos_Aires
+    const now = new Date()
+    const formatter = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Argentina/Buenos_Aires",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    })
+    const timeFormatter = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "America/Argentina/Buenos_Aires",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    })
+
+    const todayInArg = formatter.format(now)
+    const currentTimeArg = timeFormatter.format(now)
+    const [y, m, d] = todayInArg.split("-").map(Number)
+    const tomorrowObj = new Date(Date.UTC(y, m - 1, d + 1, 12, 0, 0))
+    const targetDate = formatter.format(tomorrowObj)
+    const targetDateFormatted = tomorrowObj.toLocaleDateString("es-AR", {
+      weekday: "long",
+      day: "numeric",
+      month: "long"
+    }).toUpperCase()
+
+    const [hh, mm] = currentTimeArg.split(":").map(Number)
+    const isPastCronTime = (hh > 23) || (hh === 23 && mm >= 15)
+
+    // 2. Consultar logs de auditoría (tabla production_cut_logs con fallback a settings)
+    let lastLog: any = null
+
+    try {
+      const { data: logRow, error: logErr } = await supabase
+        .from('production_cut_logs')
+        .select('*')
+        .eq('target_date', targetDate)
+        .order('triggered_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
+
+      if (!logErr && logRow) {
+        lastLog = logRow
+      }
+    } catch (_) {}
+
+    // Fallback a settings si no hay log en tabla
+    if (!lastLog) {
+      try {
+        const { data: settingRow } = await supabase
+          .from('settings')
+          .select('value')
+          .eq('key', `production_cut_status_${targetDate}`)
+          .maybeSingle()
+
+        if (settingRow?.value) {
+          lastLog = JSON.parse(settingRow.value)
+        }
+      } catch (_) {}
+    }
+
+    // Si aún no hay log pero hay lock_entry en settings:
+    if (!lastLog) {
+      try {
+        const { data: lockRow } = await supabase
+          .from('settings')
+          .select('value')
+          .eq('key', `daily_cut_lock_${targetDate}`)
+          .maybeSingle()
+
+        if (lockRow?.value) {
+          lastLog = {
+            target_date: targetDate,
+            triggered_at: lockRow.value,
+            status: 'SUCCESS',
+            recipient: 'graciel.ch@gmail.com',
+            total_viandas: 0
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 3. Determinar estado
+    let status: 'SENT_OK' | 'PENDING' | 'OVERDUE_NOT_RUN' | 'FAILED' = 'PENDING'
+    if (lastLog) {
+      if (lastLog.status === 'SUCCESS') {
+        status = 'SENT_OK'
+      } else if (lastLog.status === 'FAILED') {
+        status = 'FAILED'
+      } else if (lastLog.status === 'SKIPPED_LOCK') {
+        status = 'SENT_OK'
+      }
+    } else {
+      if (isPastCronTime) {
+        status = 'OVERDUE_NOT_RUN'
+      } else {
+        status = 'PENDING'
+      }
+    }
+
+    // 4. Calcular desglose preliminar mediante dryRun
+    const dryRunRes = await sendConsolidatedProductionCutEmail({
+      targetDate,
+      dryRun: true
+    })
+
+    const summary = dryRunRes.summary
+    const isNoOrder = dryRunRes.type === 'no_order_simulation' || !summary || summary.grandTotal === 0
+
+    let tradCiabatta = 0
+    let tradPbt = 0
+    let vegCiabatta = 0
+    let vegPbt = 0
+
+    if (summary?.recipeBreakdown) {
+      summary.recipeBreakdown.traditional?.forEach((r: any) => {
+        const n = (r.recipeName || '').toLowerCase()
+        if (n.includes('pbt') || n.includes('pebete')) {
+          tradPbt += r.qty
+        } else {
+          tradCiabatta += r.qty
+        }
+      })
+
+      summary.recipeBreakdown.vegetarian?.forEach((r: any) => {
+        const n = (r.recipeName || '').toLowerCase()
+        if (n.includes('pbt') || n.includes('pebete')) {
+          vegPbt += r.qty
+        } else {
+          vegCiabatta += r.qty
+        }
+      })
+    }
+
+    const preview = {
+      hasEvents: !isNoOrder,
+      shows: summary?.showName || 'Sin eventos programados',
+      venues: summary?.venueName || '—',
+      grandTotal: summary?.grandTotal || 0,
+      grandTrad: summary?.grandTrad || 0,
+      tradCiabatta: tradCiabatta || summary?.grandTrad || 0,
+      tradPbt,
+      grandVeg: summary?.grandVeg || 0,
+      vegCiabatta: vegCiabatta || summary?.grandVeg || 0,
+      vegPbt,
+      grandSintacc: summary?.grandSintacc || 0,
+      grandVegan: summary?.grandVegan || 0,
+      grandWater: summary?.grandWater || 0
+    }
+
+    return {
+      success: true,
+      data: {
+        targetDate,
+        targetDateFormatted,
+        currentTimeArg,
+        isPastCronTime,
+        status,
+        lastLog,
+        preview
+      }
+    }
+  } catch (err: any) {
+    console.error("Error in getTomorrowProductionCutStatusAction:", err)
+    return { success: false, error: err.message }
+  }
+}
+
+

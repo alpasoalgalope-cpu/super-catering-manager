@@ -1583,6 +1583,52 @@ export function generateNoOrderProductionHtml(params: {
 export const DEFAULT_PRODUCTION_EMAIL = "graciel.ch@gmail.com"
 export const DEFAULT_ADMIN_EMAIL = "fschottenfeld@gmail.com"
 
+export interface ProductionCutLogEntry {
+  target_date: string
+  status: 'SUCCESS' | 'FAILED' | 'SKIPPED_LOCK'
+  total_viandas: number
+  recipient: string
+  resend_email_id?: string | null
+  error_message?: string | null
+  metadata?: any
+}
+
+export async function recordProductionCutLog(supabase: any, entry: ProductionCutLogEntry) {
+  // 1. Inserción en tabla de auditoría production_cut_logs
+  try {
+    const { error } = await supabase.from('production_cut_logs').insert([{
+      target_date: entry.target_date,
+      triggered_at: new Date().toISOString(),
+      status: entry.status,
+      total_viandas: entry.total_viandas,
+      resend_email_id: entry.resend_email_id || null,
+      recipient: entry.recipient,
+      error_message: entry.error_message || null,
+      metadata: entry.metadata || null
+    }])
+    if (error && error.code !== '42P01') {
+      console.warn('[recordProductionCutLog] Notice inserting into production_cut_logs:', error.message)
+    }
+  } catch (err: any) {
+    console.warn('[recordProductionCutLog] Table insert error:', err.message)
+  }
+
+  // 2. Dual-write en settings para resiliencia y disponibilidad inmediata en dashboard
+  try {
+    const statusPayload = {
+      ...entry,
+      triggered_at: new Date().toISOString()
+    }
+    await supabase.from('settings').upsert({
+      key: `production_cut_status_${entry.target_date}`,
+      value: JSON.stringify(statusPayload),
+      updated_at: new Date().toISOString()
+    })
+  } catch (settingsErr: any) {
+    console.warn('[recordProductionCutLog] Settings backup update error:', settingsErr.message)
+  }
+}
+
 export async function sendConsolidatedProductionCutEmail({
   targetDate,
   targetEmail = DEFAULT_PRODUCTION_EMAIL,
@@ -1596,11 +1642,13 @@ export async function sendConsolidatedProductionCutEmail({
   dryRun?: boolean
   force?: boolean
 } = {}) {
+  let serviceDateStr = targetDate || ""
+  const fromAddress = resolveSender()
+
   try {
     const supabase = getEmailSupabaseClient()
 
     // 1. Determinar fecha del servicio (mañana en America/Argentina/Buenos_Aires)
-    let serviceDateStr = targetDate
     if (!serviceDateStr) {
       const now = new Date()
       const formatter = new Intl.DateTimeFormat("en-CA", {
@@ -1642,6 +1690,13 @@ export async function sendConsolidatedProductionCutEmail({
 
           if (diffMinutes < 60) {
             console.log(`[sendConsolidatedProductionCutEmail] Bloqueo anti-duplicados activo para ${serviceDateStr}. Enviado hace ${diffMinutes} min.`)
+            await recordProductionCutLog(supabase, {
+              target_date: serviceDateStr,
+              status: 'SKIPPED_LOCK',
+              total_viandas: 0,
+              recipient: targetEmail,
+              error_message: `Omitido: candado anti-duplicados activo (${diffMinutes} min transcurridos)`
+            })
             return {
               success: true,
               skipped: true,
@@ -1696,18 +1751,38 @@ export async function sendConsolidatedProductionCutEmail({
         replyTo: "alpaso.algalope@gmail.com"
       })
 
-      if (!dryRun && sendRes.success) {
-        try {
-          const lockKey = `daily_cut_lock_${serviceDateStr}`
-          await supabase
-            .from("settings")
-            .upsert({
-              key: lockKey,
-              value: new Date().toISOString(),
-              updated_at: new Date().toISOString()
-            })
-        } catch (saveLockErr) {
-          console.warn("[sendConsolidatedProductionCutEmail] Error guardando lock anti-duplicados:", saveLockErr)
+      if (!dryRun) {
+        if (sendRes.success) {
+          try {
+            const lockKey = `daily_cut_lock_${serviceDateStr}`
+            await supabase
+              .from("settings")
+              .upsert({
+                key: lockKey,
+                value: new Date().toISOString(),
+                updated_at: new Date().toISOString()
+              })
+          } catch (saveLockErr) {
+            console.warn("[sendConsolidatedProductionCutEmail] Error guardando lock anti-duplicados:", saveLockErr)
+          }
+
+          await recordProductionCutLog(supabase, {
+            target_date: serviceDateStr,
+            status: 'SUCCESS',
+            total_viandas: 0,
+            recipient: targetEmail,
+            resend_email_id: sendRes.id || null,
+            metadata: { type: 'no_order', cc: cleanCc }
+          })
+        } else {
+          await recordProductionCutLog(supabase, {
+            target_date: serviceDateStr,
+            status: 'FAILED',
+            total_viandas: 0,
+            recipient: targetEmail,
+            error_message: sendRes.error || 'Error al enviar correo por Resend',
+            metadata: { type: 'no_order', cc: cleanCc }
+          })
         }
       }
 
@@ -2147,7 +2222,6 @@ export async function sendConsolidatedProductionCutEmail({
     }
 
     // Enviar correo CONSOLIDADO ÚNICO a Graciela (graciel.ch@gmail.com) con copia a Fernando (fschottenfeld@gmail.com)
-    const fromAddress = resolveSender()
     const toRecipients = [targetEmail.trim()]
     const cleanCc = ccEmail && ccEmail.trim().toLowerCase() !== targetEmail.trim().toLowerCase()
       ? [ccEmail.trim()]
@@ -2162,18 +2236,56 @@ export async function sendConsolidatedProductionCutEmail({
       replyTo: "alpaso.algalope@gmail.com"
     })
 
-    if (!dryRun && sendResult.success) {
-      try {
-        const lockKey = `daily_cut_lock_${serviceDateStr}`
-        await supabase
-          .from("settings")
-          .upsert({
-            key: lockKey,
-            value: new Date().toISOString(),
-            updated_at: new Date().toISOString()
-          })
-      } catch (saveLockErr) {
-        console.warn("[sendConsolidatedProductionCutEmail] Error guardando lock anti-duplicados:", saveLockErr)
+    if (!dryRun) {
+      if (sendResult.success) {
+        try {
+          const lockKey = `daily_cut_lock_${serviceDateStr}`
+          await supabase
+            .from("settings")
+            .upsert({
+              key: lockKey,
+              value: new Date().toISOString(),
+              updated_at: new Date().toISOString()
+            })
+        } catch (saveLockErr) {
+          console.warn("[sendConsolidatedProductionCutEmail] Error guardando lock anti-duplicados:", saveLockErr)
+        }
+
+        await recordProductionCutLog(supabase, {
+          target_date: serviceDateStr,
+          status: 'SUCCESS',
+          total_viandas: grandTotal,
+          recipient: targetEmail,
+          resend_email_id: sendResult.id || null,
+          metadata: {
+            type: 'consolidated',
+            shows: showsCombined,
+            grandTrad,
+            grandVeg,
+            grandSintacc,
+            grandVegan,
+            grandWater,
+            cc: cleanCc
+          }
+        })
+      } else {
+        await recordProductionCutLog(supabase, {
+          target_date: serviceDateStr,
+          status: 'FAILED',
+          total_viandas: grandTotal,
+          recipient: targetEmail,
+          error_message: sendResult.error || 'Error al enviar correo por Resend',
+          metadata: {
+            type: 'consolidated',
+            shows: showsCombined,
+            grandTrad,
+            grandVeg,
+            grandSintacc,
+            grandVegan,
+            grandWater,
+            cc: cleanCc
+          }
+        })
       }
     }
 
@@ -2189,6 +2301,18 @@ export async function sendConsolidatedProductionCutEmail({
     }
   } catch (err: any) {
     console.error("[sendConsolidatedProductionCutEmail Error]", err)
+    if (!dryRun) {
+      try {
+        const supabase = getEmailSupabaseClient()
+        await recordProductionCutLog(supabase, {
+          target_date: serviceDateStr || new Date().toISOString().slice(0, 10),
+          status: 'FAILED',
+          total_viandas: 0,
+          recipient: targetEmail || DEFAULT_PRODUCTION_EMAIL,
+          error_message: err.message
+        })
+      } catch (_) {}
+    }
     return { success: false, error: err.message }
   }
 }

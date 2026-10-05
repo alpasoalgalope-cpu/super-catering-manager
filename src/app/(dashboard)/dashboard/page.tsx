@@ -1,6 +1,7 @@
 "use client";
 
 import MonthlyScheduleCalendar from "@/components/dashboard/MonthlyScheduleCalendar";
+import ProductionCutCard from "@/components/dashboard/ProductionCutCard";
 import React, { useEffect, useState } from "react"
 import DashboardCard from "@/components/ui/DashboardCard"
 import { 
@@ -965,6 +966,9 @@ export default function DashboardPage() {
           </div>
         </div>
       )}
+
+      {/* PANEL DE CONTROL: ESTADO DE CORTE DE PRODUCCIÓN (MAÑANA) */}
+      <ProductionCutCard />
 
       {/* CRONOGRAMA MENSUAL DE PASAJEROS Y DEMANDA (SEGUNDO LUGAR) */}
       <MonthlyScheduleCalendar events={allEvents} role={role} />
