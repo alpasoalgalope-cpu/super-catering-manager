@@ -63,6 +63,77 @@ export interface OnlineStoreEvent {
   }
 }
 
+export type LegacyComboSlot = 'tradicional' | 'vegetariano' | 'vegano' | 'sintacc'
+
+export const STORE_PRODUCT_CATEGORIES = [
+  'Viandas',
+  'Postres',
+  'Snacks / Chipá',
+  'Empanadas',
+] as const
+
+export interface StoreCatalogProduct {
+  id: string
+  slug: string
+  name: string
+  description: string | null
+  category: string
+  default_price: number
+  image_url: string | null
+  badge: string | null
+  is_active: boolean
+  sort_order: number
+  counts_for_commission: boolean
+  legacy_slot: LegacyComboSlot | null
+  created_at?: string
+  updated_at?: string
+}
+
+export interface StoreEventProduct {
+  id?: string
+  store_event_id: string
+  product_id: string
+  is_enabled: boolean
+  custom_price: number | null
+  custom_name: string | null
+  custom_description: string | null
+  sort_order: number | null
+  store_catalog_products?: StoreCatalogProduct
+}
+
+export interface ResolvedStoreProduct {
+  product_id: string
+  slug: string
+  name: string
+  description: string | null
+  category: string
+  price: number
+  image_url: string | null
+  badge: string | null
+  sort_order: number
+  counts_for_commission: boolean
+  legacy_slot: LegacyComboSlot | null
+}
+
+export interface OrderItemBreakdown {
+  product_id: string | null
+  name: string
+  category: string
+  qty: number
+  unit_price: number
+  subtotal: number
+  legacy_slot: LegacyComboSlot | null
+  counts_for_commission: boolean
+}
+
+export interface UnitExtraItem {
+  product_id?: string | null
+  name: string
+  category?: string
+  qty: number
+  unit_price: number
+}
+
 export interface OnlineOrder {
   id: string
   store_event_id: string
@@ -79,6 +150,9 @@ export interface OnlineOrder {
   price_veg_unit: number
   price_sintacc_unit: number
   price_vegan_unit: number
+
+  items_breakdown?: OrderItemBreakdown[]
+  extras_amount?: number
 
   total_amount: number
 

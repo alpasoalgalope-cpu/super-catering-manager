@@ -267,8 +267,65 @@ export function generateAndDownloadSalesPdf({
         margin: { left: 14, right: 14 }
       });
 
+      // Table 3 (optional): Extras / Postres — Bulto aparte (envueltos individuales)
+      const rawUnitExtras = u.extras || u.extras_breakdown || [];
+      let parsedUnitExtras: Array<{ name: string; category?: string; qty: number }> = [];
+      try {
+        const arr = typeof rawUnitExtras === 'string' ? JSON.parse(rawUnitExtras) : rawUnitExtras;
+        if (Array.isArray(arr)) {
+          parsedUnitExtras = arr
+            .filter((ex: any) => ex && ex.name && Number(ex.qty) > 0)
+            .map((ex: any) => ({
+              name: String(ex.name),
+              category: ex.category ? String(ex.category) : 'Extras',
+              qty: Number(ex.qty) || 0,
+            }));
+        }
+      } catch {}
+
+      let nextBlockY = ((doc as any).lastAutoTable?.finalY || 165) + 7;
+
+      if (parsedUnitExtras.length > 0) {
+        const extrasTotalQty = parsedUnitExtras.reduce((sum, ex) => sum + ex.qty, 0);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(10);
+        doc.setTextColor(180, 83, 9);
+        doc.text('3. EXTRAS / POSTRES — BULTO APARTE (ENVUELTOS INDIVIDUALES)', 14, nextBlockY);
+
+        autoTable(doc, {
+          startY: nextBlockY + 3,
+          head: [['ARTÍCULO / EXTRA (BULTO APARTE)', 'CATEGORÍA', 'CANTIDAD']],
+          body: [
+            ...parsedUnitExtras.map(ex => [ex.name, ex.category || 'Extras', String(ex.qty)]),
+            ['TOTAL EXTRAS / POSTRES (ENVUELTOS INDIVIDUALES)', '', String(extrasTotalQty)],
+          ],
+          theme: 'grid',
+          headStyles: { fillColor: [180, 83, 9], textColor: [255, 255, 255], fontStyle: 'bold', fontSize: 9, cellPadding: 3 },
+          bodyStyles: { fontSize: 9, fontStyle: 'bold', textColor: [0, 0, 0], cellPadding: 2.5 },
+          columnStyles: {
+            0: { cellWidth: 105 },
+            1: { cellWidth: 45 },
+            2: { cellWidth: 32, halign: 'right' }
+          },
+          didParseCell: function(data: any) {
+            if (data.row.index === parsedUnitExtras.length) {
+              data.cell.styles.fillColor = [254, 243, 199];
+              data.cell.styles.fontSize = 9.5;
+              data.cell.styles.fontStyle = 'bold';
+              if (data.column.index === 2) {
+                data.cell.styles.fillColor = [180, 83, 9];
+                data.cell.styles.textColor = [255, 255, 255];
+              }
+            }
+          },
+          margin: { left: 14, right: 14 }
+        });
+
+        nextBlockY = ((doc as any).lastAutoTable?.finalY || nextBlockY + 30) + 7;
+      }
+
       // Observations Box
-      const table2Bottom = ((doc as any).lastAutoTable?.finalY || 165) + 7;
+      const table2Bottom = nextBlockY;
       doc.setFillColor(...lightGrayBg);
       doc.setDrawColor(0, 0, 0);
       doc.setLineDashPattern([2, 2], 0);
@@ -336,6 +393,12 @@ export function generateAndDownloadSalesPdf({
         if (ord.qty_vegetariano > 0) items.push(`${ord.qty_vegetariano}x ${isPbt ? 'Pebete Veg' : (isCircus ? 'Sándwich Veg' : 'Veg')}`);
         if (ord.qty_sintacc > 0) items.push(`${ord.qty_sintacc}x Sin TACC`);
         if (ord.qty_vegano > 0) items.push(`${ord.qty_vegano}x ${isPbt ? 'Pebete Vegano' : (isCircus ? 'Sándwich Vegano' : 'Vegano')}`);
+        const extraItems = Array.isArray(ord.items_breakdown)
+          ? ord.items_breakdown.filter((it: any) => !it.legacy_slot && Number(it.qty) > 0)
+          : [];
+        extraItems.forEach((ex: any) => {
+          items.push(`+ ${ex.qty}x ${ex.name}`);
+        });
         const comboText = items.join(', ') || (isPbt ? '1x Pebete (PBT)' : (isCircus ? '1x Sándwich' : '1x Vianda'));
         const name = (ord.online_customers?.full_name || ord.full_name || 'PASAJERO ONLINE').toUpperCase();
         const phone = ord.online_customers?.phone || ord.phone || 'S/D';

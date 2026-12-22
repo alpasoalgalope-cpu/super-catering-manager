@@ -8,17 +8,34 @@ import {
   Calculator, Truck, Users, Plus, Trash2, Calendar,
   ClipboardList, MapPin, AlertCircle, CheckCircle2,
   Save, Printer, Loader2, Building2, ChevronDown, ChevronUp,
-  ShieldAlert, Unlock, Navigation, ExternalLink
+  ShieldAlert, Unlock, Navigation, ExternalLink, RotateCcw, Sparkles
 } from "lucide-react"
 import FleetModal from "@/components/forms/FleetModal"
 import CoordinatorModal from "@/components/forms/CoordinatorModal"
 import LogisticTransitPlanner from "@/components/logistics/LogisticTransitPlanner"
 import { syncStockForSaleAction } from "@/app/actions/stock"
+import {
+  CommercialRuleConfig,
+  UnitRuleInput,
+  normalizeCommercialRule,
+  evaluateCommercialRules,
+} from "@/lib/commercial-rules-engine"
+
+interface UnitExtraRow {
+  id: string
+  product_id?: string | null
+  name: string
+  category?: string
+  qty: number
+  unit_price: number
+}
+
 interface UnitRecord {
   id: string
   name: string
   vehicle_id: string
   coordinator_id: string
+  pax_projected: number | null
   sold: number
   liberated: number
   traditional: number
@@ -26,8 +43,12 @@ interface UnitRecord {
   vegana: number
   sin_tacc: number
   water: number
+  water_manual_override: boolean
+  liberated_override: boolean
+  exception_note: string
   observations: string
   details: { id: string; category: string; qty: number; obs: string }[]
+  extras: UnitExtraRow[]
   isExpanded: boolean
 }
 
@@ -46,9 +67,14 @@ const newUnit = (name: string): UnitRecord => ({
   name,
   vehicle_id: "",
   coordinator_id: "",
+  pax_projected: null,
   sold: 0, liberated: 0,
   traditional: 0, vegetarian: 0, vegana: 0, sin_tacc: 0,
-  water: 0, observations: "", details: [], isExpanded: true,
+  water: 0,
+  water_manual_override: false,
+  liberated_override: false,
+  exception_note: "",
+  observations: "", details: [], extras: [], isExpanded: true,
 })
 
 export default function EventSalesForm({ initialEventId, initialCompany, commercialRules = [], coordinators: initCoordinators = [], vehicles: initVehicles = [], clients = [] }: any) {
@@ -80,6 +106,24 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
   const [coordModal, setCoordModal] = useState(false)
   const [vehicles, setVehicles] = useState(initVehicles)
   const [coordinators, setCoordinators] = useState(initCoordinators)
+  const [catalogExtras, setCatalogExtras] = useState<Array<{ id: string; name: string; category: string; default_price: number }>>([])
+
+  useEffect(() => {
+    async function loadExtraCatalog() {
+      try {
+        const { data } = await supabase
+          .from('store_catalog_products')
+          .select('id, name, category, default_price')
+          .is('legacy_slot', null)
+          .eq('is_active', true)
+          .order('sort_order', { ascending: true })
+        if (data) setCatalogExtras(data as any[])
+      } catch {
+        // Ignore if migration 039 isn't applied yet
+      }
+    }
+    loadExtraCatalog()
+  }, [])
 
   // Quick Add Company to Event State
   const [showAddCompanyModal, setShowAddCompanyModal] = useState(false)
@@ -235,77 +279,119 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
     return anyMatch?.id || ""
   }
 
+  // --- Commercial Rule (Centralized from Supabase `commercial_rules` via hybrid engine) ---
+  const activeRule: CommercialRuleConfig | null = useMemo(() => {
+    if (!selectedCompany) return null
+    const cRecord = clients.find((c: any) => c.name?.toLowerCase().trim() === selectedCompany?.toLowerCase().trim())
+    const cRule = commercialRules.find((r: any) =>
+      (r.client_id && r.client_id === cRecord?.id) ||
+      (r.company_name?.toLowerCase().trim() === selectedCompany?.toLowerCase().trim())
+    )
+    if (!cRule && !cRecord) {
+      return normalizeCommercialRule({ noRuleFound: true }, undefined, selectedCompany)
+    }
+    return normalizeCommercialRule(cRule || null, cRecord, selectedCompany)
+  }, [selectedCompany, commercialRules, clients])
+
+  const buildUnitRuleInputs = useCallback((list: UnitRecord[]): UnitRuleInput[] => {
+    return list.map((u) => {
+      const veh = vehicles.find((v: any) => v.id === u.vehicle_id)
+      return {
+        id: u.id,
+        name: u.name,
+        sold: Number(u.sold) || 0,
+        liberated: Number(u.liberated) || 0,
+        traditional: Number(u.traditional) || 0,
+        vegetarian: Number(u.vegetarian) || 0,
+        vegana: Number(u.vegana) || 0,
+        sin_tacc: Number(u.sin_tacc) || 0,
+        water: Number(u.water) || 0,
+        pax_projected: u.pax_projected != null && Number(u.pax_projected) > 0 ? Number(u.pax_projected) : null,
+        vehicle_type: veh?.vehicle_type || null,
+        vehicle_name: veh?.internal_name || u.name,
+        water_manual_override: Boolean(u.water_manual_override),
+        liberated_override: Boolean(u.liberated_override),
+        exception_note: u.exception_note || "",
+        extras: (u.extras || []).map((ex) => ({ qty: Number(ex.qty) || 0, unit_price: Number(ex.unit_price) || 0 })),
+      }
+    })
+  }, [vehicles])
+
   const applyOnlineSalesToUnits = (salesInfo: any, fallbackAssignedBuses: any[] = []) => {
     if (!salesInfo || !salesInfo.ordersByBus) return
 
     const busKeys = Object.keys(salesInfo.ordersByBus)
     if (busKeys.length === 0) return
 
-    const compName = selectedCompany || ''
     const pax = paxOverride !== null ? paxOverride : (projectedPax || 0)
-    const globalOcupationPct = pax > 0 ? (salesInfo.totalViandas / pax) * 100 : 0
-
-    const isCircus = compName.toLowerCase().includes('circus') || activeRule?.company_name?.toLowerCase().includes('circus')
-    const isTerco = compName.toLowerCase().includes('terco') || activeRule?.company_name?.toLowerCase().includes('terco')
-    const isRock = compName.toLowerCase().includes('rock') || activeRule?.company_name?.toLowerCase().includes('rock')
-    const isProxima = compName.toLowerCase().includes('proxima') || compName.toLowerCase().includes('próxima') || activeRule?.company_name?.toLowerCase().includes('proxima') || activeRule?.company_name?.toLowerCase().includes('próxima')
-    const isRV = compName.toLowerCase().includes('rv traslados') || activeRule?.company_name?.toLowerCase().includes('rv traslados')
 
     setUnits(prevUnits => {
-      return busKeys.map((busName, idx) => {
+      const draftUnits: UnitRecord[] = busKeys.map((busName, idx) => {
         const b = salesInfo.ordersByBus[busName]
         const totalViandas = (b.trad || 0) + (b.veg || 0) + (b.vegan || 0) + (b.st || 0)
-        
+
         // Match existing unit by exact/normalized name if it was already configured
         const matchedByName = prevUnits.find(u => u.name?.trim().toLowerCase() === busName?.trim().toLowerCase())
         const existingU = matchedByName || (prevUnits.length === busKeys.length ? prevUnits[idx] : null)
         const fallbackBus = fallbackAssignedBuses[idx]
-        
+
         const autoMatchedCoordId = matchCoordinatorByBusName(busName)
         const vId = existingU?.vehicle_id || fallbackBus?.vehicle_id || ""
         const cId = (existingU && matchedByName ? existingU.coordinator_id : "") || autoMatchedCoordId || fallbackBus?.coordinator_id || ""
         const libCount = existingU?.liberated ?? 1
-
-        let calculatedWater = 0
-        if (isCircus || isTerco) {
-          calculatedWater = 0
-        } else if (isRock || isProxima) {
-          calculatedWater = totalViandas + libCount
-        } else if (isRV) {
-          calculatedWater = totalViandas + (globalOcupationPct >= 50 ? libCount : 0)
-        } else if (activeRule?.includes_water === false) {
-          calculatedWater = 0
-        } else if (activeRule?.is_mayorista) {
-          calculatedWater = totalViandas + libCount
-        } else if (globalOcupationPct >= 50 && (activeRule?.tier_50_enabled ?? true)) {
-          calculatedWater = totalViandas + libCount
-        } else {
-          const coordiWater = (activeRule?.tier_10_enabled ?? true) && Boolean(activeRule?.tier_10_water) && globalOcupationPct >= 10 && libCount > 0 ? 1 : 0
-          calculatedWater = totalViandas + coordiWater
-        }
+        const unitPax = existingU?.pax_projected ?? (fallbackBus?.pax_projected != null ? Number(fallbackBus.pax_projected) : null)
 
         return {
           id: existingU?.id || crypto.randomUUID(),
           name: busName || existingU?.name || `Micro ${idx + 1}`,
           vehicle_id: vId,
           coordinator_id: cId,
+          pax_projected: unitPax,
           sold: totalViandas,
           liberated: libCount,
           traditional: b.trad || 0,
           vegetarian: b.veg || 0,
           vegana: b.vegan || 0,
           sin_tacc: b.st || 0,
-          water: calculatedWater,
+          water: existingU?.water_manual_override ? existingU.water : 0,
+          water_manual_override: Boolean(existingU?.water_manual_override),
+          liberated_override: Boolean(existingU?.liberated_override),
+          exception_note: existingU?.exception_note || "",
           observations: `Importado de Tienda Online (${salesInfo.totalOrders} pedidos)`,
           details: existingU?.details || [],
+          extras: (b.extras || []).map((ex: any) => ({
+            id: crypto.randomUUID(),
+            product_id: ex.product_id || null,
+            name: ex.name,
+            category: ex.category || 'Extras',
+            qty: Number(ex.qty) || 0,
+            unit_price: Number(ex.unit_price) || 0,
+          })),
           isExpanded: true
         }
       })
+
+      // Compute suggested water via hybrid engine without overwriting manual courtesies
+      const evaluated = evaluateCommercialRules({
+        rule: activeRule,
+        globalPax: pax,
+        units: buildUnitRuleInputs(draftUnits),
+        selectedEventId,
+        selectedCompany,
+        allowGlobalOverride: allowCommercialOverride,
+      })
+
+      return draftUnits.map((u) => {
+        if (u.water_manual_override) return u
+        const uEval = evaluated.unitEvaluations[u.id]
+        return { ...u, water: uEval ? uEval.suggestedWater : u.water }
+      })
     })
 
+    const extrasSuffix = salesInfo.totalExtrasQty > 0 ? ` y ${salesInfo.totalExtrasQty} extra(s)/postre(s)` : ''
     setMessage({
       type: 'success',
-      text: `¡Se importaron con éxito ${salesInfo.totalViandas} viandas desde la Tienda Online asignando a cada coordinador según su micro!`
+      text: `¡Se importaron con éxito ${salesInfo.totalViandas} viandas${extrasSuffix} desde la Tienda Online asignando a cada coordinador según su micro!`
     })
   }
 
@@ -361,14 +447,20 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
               .order('created_at', { ascending: true })
 
             if (oOrders && oOrders.length > 0) {
-              const ordersByBus: Record<string, { trad: number; veg: number; vegan: number; st: number; total: number }> = {}
+              const ordersByBus: Record<string, {
+                trad: number; veg: number; vegan: number; st: number; total: number;
+                extrasMap: Record<string, { product_id?: string | null; name: string; category: string; qty: number; unit_price: number }>;
+                extras: Array<{ product_id?: string | null; name: string; category: string; qty: number; unit_price: number }>;
+              }> = {}
               let trad = 0, veg = 0, vegan = 0, st = 0
+              let totalExtrasQty = 0
+              let totalExtrasAmount = 0
 
               oOrders.forEach(o => {
                 const rawBus = o.bus_identifier?.trim()
                 const bName = (!rawBus || rawBus.toUpperCase() === 'N/A' || rawBus === '') ? "Micro 1" : rawBus
                 if (!ordersByBus[bName]) {
-                  ordersByBus[bName] = { trad: 0, veg: 0, vegan: 0, st: 0, total: 0 }
+                  ordersByBus[bName] = { trad: 0, veg: 0, vegan: 0, st: 0, total: 0, extrasMap: {}, extras: [] }
                 }
                 const t = Number(o.qty_tradicional) || 0
                 const v = Number(o.qty_vegetariano) || 0
@@ -385,12 +477,40 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                 veg += v
                 vegan += vg
                 st += s
+
+                // Aggregate non-legacy extras from items_breakdown without touching viandas/sold
+                const breakdown = Array.isArray(o.items_breakdown) ? o.items_breakdown : []
+                breakdown.forEach((item: any) => {
+                  if (item.legacy_slot) return
+                  const q = Number(item.qty) || 0
+                  if (q <= 0) return
+                  const uPrice = Number(item.unit_price) || 0
+                  const key = `${item.product_id || item.name}__${uPrice}`
+                  if (!ordersByBus[bName].extrasMap[key]) {
+                    ordersByBus[bName].extrasMap[key] = {
+                      product_id: item.product_id || null,
+                      name: item.name || 'Extra',
+                      category: item.category || 'Extras',
+                      qty: 0,
+                      unit_price: uPrice,
+                    }
+                  }
+                  ordersByBus[bName].extrasMap[key].qty += q
+                  totalExtrasQty += q
+                  totalExtrasAmount += q * uPrice
+                })
+              })
+
+              Object.values(ordersByBus).forEach(b => {
+                b.extras = Object.values(b.extrasMap)
               })
 
               detectedOnlineSales = {
                 storeTitle: matchedStores[0]?.title || selectedCompany,
                 totalOrders: oOrders.length,
                 totalViandas: trad + veg + vegan + st,
+                totalExtrasQty,
+                totalExtrasAmount,
                 trad, veg, vegan, stacc: st,
                 ordersByBus,
                 orders: oOrders
@@ -449,20 +569,44 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
               // Mapear el micro asignado
               let v_id = du.vehicle_id || ""
               let c_id = du.coordinator_id || ""
+              let busPax: number | null = du.pax_projected != null && Number(du.pax_projected) > 0 ? Number(du.pax_projected) : null
               if (assignedBuses.length > 0) {
                  const busRecord = assignedBuses.shift()
                  if (!v_id) v_id = busRecord.vehicle_id || ""
                  if (!c_id) c_id = busRecord.coordinator_id || ""
+                 if (busPax === null && busRecord.pax_projected != null && Number(busRecord.pax_projected) > 0) {
+                   busPax = Number(busRecord.pax_projected)
+                 }
               }
               if (!c_id) {
                  c_id = matchCoordinatorByBusName(du.unit_name)
               }
+
+              let parsedExtras: UnitExtraRow[] = []
+              try {
+                const rawExtras = typeof du.extras_breakdown === 'string'
+                  ? JSON.parse(du.extras_breakdown)
+                  : du.extras_breakdown
+                if (Array.isArray(rawExtras)) {
+                  parsedExtras = rawExtras
+                    .filter((ex: any) => Number(ex?.qty) > 0)
+                    .map((ex: any) => ({
+                      id: crypto.randomUUID(),
+                      product_id: ex.product_id || null,
+                      name: ex.name || 'Extra',
+                      category: ex.category || 'Extras',
+                      qty: Number(ex.qty) || 0,
+                      unit_price: Number(ex.unit_price) || 0,
+                    }))
+                }
+              } catch (e) {}
 
               return {
                 id: crypto.randomUUID(),
                 name: du.unit_name || "Micro",
                 vehicle_id: v_id,
                 coordinator_id: c_id,
+                pax_projected: busPax,
                 sold: Number(du.sold_qty) || 0,
                 liberated: Number(du.liberated_qty) || 0,
                 traditional: Number(du.traditional) || 0,
@@ -470,18 +614,43 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                 vegana: Number(du.vegana) || 0,
                 sin_tacc: Number(du.sin_tacc) || 0,
                 water: Number(du.water_qty) || 0,
+                water_manual_override: Boolean(du.water_manual_override),
+                liberated_override: Boolean(du.liberated_override),
+                exception_note: du.exception_note || "",
                 observations: du.observations || "",
                 details: parsedDetails,
+                extras: parsedExtras,
                 isExpanded: true
               }
             })
-            setUnits(mappedUnits)
+            // Si es una carga histórica (pre-040 donde water_manual_override era null/undefined) y el agua guardada difiere del sugerido, preservarla como cortesía manual para no pisarla al abrir
+            const headerPax = Number(header.pax_projected) || projectedPax || 0
+            const preCheck = evaluateCommercialRules({
+              rule: activeRule,
+              globalPax: headerPax,
+              units: buildUnitRuleInputs(mappedUnits),
+              selectedEventId,
+              selectedCompany,
+              allowGlobalOverride: false,
+            })
+            const preservedUnits = mappedUnits.map((u, i) => {
+              const rawDu = dbUnits[i]
+              if (rawDu && rawDu.water_manual_override == null) {
+                const suggested = preCheck.unitEvaluations[u.id]?.suggestedWater
+                if (suggested !== undefined && u.water !== suggested) {
+                  return { ...u, water_manual_override: true }
+                }
+              }
+              return u
+            })
+            setUnits(preservedUnits)
           } else {
             if (assignedBuses.length > 0) {
               setUnits(assignedBuses.map((ab, idx) => ({
                 ...newUnit(`Micro ${idx + 1}`),
                 vehicle_id: ab.vehicle_id || "",
-                coordinator_id: ab.coordinator_id || ""
+                coordinator_id: ab.coordinator_id || "",
+                pax_projected: ab.pax_projected != null && Number(ab.pax_projected) > 0 ? Number(ab.pax_projected) : null,
               })))
             } else {
               setUnits([newUnit("Micro 1")])
@@ -490,13 +659,14 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
         } else {
           // NO HAY CABECERA MANUAL GUARDADA
           setSavedHeaderId(null)
-          if (detectedOnlineSales && detectedOnlineSales.totalViandas > 0) {
+          if (detectedOnlineSales && (detectedOnlineSales.totalViandas > 0 || detectedOnlineSales.totalExtrasQty > 0)) {
             applyOnlineSalesToUnits(detectedOnlineSales, assignedBuses)
           } else if (assignedBuses.length > 0) {
             setUnits(assignedBuses.map((ab, idx) => ({
               ...newUnit(`Micro ${idx + 1}`),
               vehicle_id: ab.vehicle_id || "",
-              coordinator_id: ab.coordinator_id || ""
+              coordinator_id: ab.coordinator_id || "",
+              pax_projected: ab.pax_projected != null && Number(ab.pax_projected) > 0 ? Number(ab.pax_projected) : null,
             })))
           } else {
             setUnits([newUnit("Micro 1")])
@@ -513,431 +683,85 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
     fetchExistingSale()
     setPaxOverride(null)
   }, [selectedEventId, selectedCompany, clients])
-  // --- Commercial Rule ---
-  const activeRule = useMemo(() => {
-    if (!selectedCompany) return null
-    // Primero buscar por ID (más seguro)
-    const cRecord = clients.find((c: any) => c.name?.toLowerCase().trim() === selectedCompany?.toLowerCase().trim())
-    const cRule = commercialRules.find((r: any) => 
-      (r.client_id && r.client_id === cRecord?.id) || 
-      (r.company_name?.toLowerCase().trim() === selectedCompany?.toLowerCase().trim())
-    )
-    
-    let rule = cRule ? { ...cRule } : null
-
-    // Fallback si no hay regla en commercial_rules pero existe cliente
-    if (!rule && cRecord) {
-      rule = {
-        company_name: cRecord.name,
-        price_base: cRecord.vianda_price || 8500,
-        price_sintacc_base: cRecord.sintacc_price || cRecord.vianda_price || 8500,
-        price_sintacc_threshold: cRecord.sintacc_price || 10000,
-        sintacc_limit_pct: cRecord.sintacc_included_pct !== undefined && cRecord.sintacc_included_pct !== null ? cRecord.sintacc_included_pct : 0,
-        free_unit_step: cRecord.free_unit_step || null,
-        coordinator_included: true,
-        driver_included: true,
-        includes_water: true,
-        noRuleFound: false
-      }
-    }
-
-    if (rule) {
-      // Load custom tier config from localStorage if available
-      let customConfig: any = {}
-      if (typeof window !== 'undefined') {
-        try {
-          const raw = localStorage.getItem(`commercial_tier_config_${rule.id}`) || 
-                      localStorage.getItem(`commercial_tier_config_${selectedCompany.trim().toLowerCase()}`)
-          if (raw) customConfig = JSON.parse(raw)
-        } catch (e) {
-          console.error(e)
-        }
-      }
-
-      const isMayoristaDefault = Boolean(
-        selectedCompany?.toLowerCase().includes("rock") || 
-        selectedCompany?.toLowerCase().includes("terco") || 
-        cRecord?.sale_type?.toLowerCase() === 'mayorista'
-      )
-
-      rule.is_mayorista = customConfig.is_mayorista ?? isMayoristaDefault
-      rule.tier_10_enabled = customConfig.tier_10_enabled ?? rule.coordinator_included ?? true
-      rule.tier_10_water = customConfig.tier_10_water ?? false
-      rule.tier_30_enabled = customConfig.tier_30_enabled ?? rule.driver_included ?? true
-      rule.tier_50_enabled = customConfig.tier_50_enabled ?? rule.includes_water ?? true
-      rule.tier_70_enabled = customConfig.tier_70_enabled ?? true
-      rule.tier_70_bonus = customConfig.tier_70_bonus !== undefined ? Number(customConfig.tier_70_bonus) : 10000
-      rule.commission_per_unit = customConfig.commission_per_unit !== undefined ? Number(customConfig.commission_per_unit) : 1000
-    }
-
-    // Circus Tours & Terco Tour NUNCA incluyen agua
-    if (rule && (
-      selectedCompany.toLowerCase().includes("terco") || 
-      rule.company_name?.toLowerCase().includes("terco") ||
-      selectedCompany.toLowerCase().includes("circus") || 
-      rule.company_name?.toLowerCase().includes("circus")
-    )) {
-      rule.includes_water = false
-      rule.tier_50_enabled = false
-      rule.tier_10_water = false
-    }
-
-    // Rock en las Venas & Proxima Estacion SIEMPRE incluyen agua + liberados agua
-    if (rule && (
-      selectedCompany.toLowerCase().includes("rock") || 
-      rule.company_name?.toLowerCase().includes("rock") ||
-      selectedCompany.toLowerCase().includes("proxima") || 
-      selectedCompany.toLowerCase().includes("próxima") || 
-      rule.company_name?.toLowerCase().includes("proxima") || 
-      rule.company_name?.toLowerCase().includes("próxima")
-    )) {
-      rule.includes_water = true
-      rule.tier_50_enabled = true
-      rule.tier_10_water = true
-    }
-
-    // RV Traslados SIEMPRE incluye agua en viandas vendidas y a partir de 50% de ocupación en liberados
-    if (rule && (
-      selectedCompany.toLowerCase().includes("rv traslados") || 
-      rule.company_name?.toLowerCase().includes("rv traslados")
-    )) {
-      rule.includes_water = true
-      rule.is_mayorista = false
-    }
-
-    return rule
-  }, [selectedCompany, commercialRules, clients])
-
   // --- Unit Handlers ---
   const addUnit = () => setUnits(prev => [...prev, newUnit(`Micro ${prev.length + 1}`)])
   const removeUnit = (id: string) => setUnits(prev => prev.length > 1 ? prev.filter(u => u.id !== id) : prev)
+
+  const syncAutoWater = useCallback((list: UnitRecord[]) => {
+    const pax = paxOverride !== null ? paxOverride : (projectedPax || 0)
+    const evaluated = evaluateCommercialRules({
+      rule: activeRule,
+      globalPax: pax,
+      units: buildUnitRuleInputs(list),
+      selectedEventId,
+      selectedCompany,
+      allowGlobalOverride: allowCommercialOverride,
+    })
+    return list.map((u) => {
+      if (u.water_manual_override) return u
+      const suggested = evaluated.unitEvaluations[u.id]?.suggestedWater
+      if (suggested !== undefined && u.water !== suggested) {
+        return { ...u, water: suggested }
+      }
+      return u
+    })
+  }, [activeRule, paxOverride, projectedPax, buildUnitRuleInputs, selectedEventId, selectedCompany, allowCommercialOverride])
 
   const updateUnit = useCallback((id: string, field: keyof UnitRecord, value: any) => {
     setUnits(prev => {
       const newUnits = prev.map(u => {
         if (u.id !== id) return u
         const updated = { ...u, [field]: value }
-        
+
         // Auto-logic: If liberated units change, add/subtract from traditional category by default
         if (field === 'liberated') {
           const diff = (Number(value) || 0) - (Number(u.liberated) || 0)
-          updated.traditional = (Number(updated.traditional) || 0) + diff
+          updated.traditional = Math.max(0, (Number(updated.traditional) || 0) + diff)
+        }
+        // Manual water edit locks courtesy override so auto-calc never overwrites gifted beverages
+        if (field === 'water') {
+          updated.water_manual_override = true
         }
         return updated
       })
 
-      if (field === 'sold' || field === 'liberated') {
-        const comp = (selectedCompany || '').toLowerCase()
-        const ruleComp = (activeRule?.company_name || '').toLowerCase()
-
-        const isCircus = comp.includes('circus') || ruleComp.includes('circus')
-        const isTerco = comp.includes('terco') || ruleComp.includes('terco')
-        const isRock = comp.includes('rock') || ruleComp.includes('rock')
-        const isProxima = comp.includes('proxima') || comp.includes('próxima') || ruleComp.includes('proxima') || ruleComp.includes('próxima')
-        const isRV = comp.includes('rv traslados') || ruleComp.includes('rv traslados')
-
-        const pax = paxOverride !== null ? paxOverride : (projectedPax || 0)
-        const totalSold = newUnits.reduce((sum, u) => sum + (Number(u.sold) || 0), 0)
-        const globalOcupationPct = pax > 0 ? (totalSold / pax) * 100 : 0
-
-        return newUnits.map(u => {
-          const soldNum = Number(u.sold) || 0
-          const libNum = Number(u.liberated) || 0
-          
-          if (isCircus || isTerco) {
-            return { ...u, water: 0 }
-          } else if (isRock || isProxima) {
-            return { ...u, water: soldNum + libNum }
-          } else if (isRV) {
-            return { ...u, water: soldNum + (globalOcupationPct >= 50 ? libNum : 0) }
-          } else if (activeRule?.includes_water === false) {
-            return { ...u, water: 0 }
-          } else if (Boolean(activeRule?.is_mayorista)) {
-            return { ...u, water: soldNum + libNum }
-          } else {
-            // Minorista por escala global
-            if (globalOcupationPct >= 50 && (activeRule?.tier_50_enabled ?? true)) {
-              return { ...u, water: soldNum + libNum }
-            } else {
-              const coordiWater = (activeRule?.tier_10_enabled ?? true) && Boolean(activeRule?.tier_10_water) && globalOcupationPct >= 10 && libNum > 0 ? 1 : 0
-              return { ...u, water: soldNum + coordiWater }
-            }
-          }
-        })
+      if (field === 'sold' || field === 'liberated' || field === 'pax_projected' || field === 'vehicle_id') {
+        return syncAutoWater(newUnits)
       }
 
       return newUnits
     })
-  }, [activeRule, selectedCompany, paxOverride, projectedPax])
+  }, [syncAutoWater])
 
-  // Recalcular agua si cambia la regla o la ocupación
-  useEffect(() => {
-    const comp = (selectedCompany || '').toLowerCase()
-    const ruleComp = (activeRule?.company_name || '').toLowerCase()
-
-    const isCircus = comp.includes('circus') || ruleComp.includes('circus')
-    const isTerco = comp.includes('terco') || ruleComp.includes('terco')
-    const isRock = comp.includes('rock') || ruleComp.includes('rock')
-    const isProxima = comp.includes('proxima') || comp.includes('próxima') || ruleComp.includes('proxima') || ruleComp.includes('próxima')
-    const isRV = comp.includes('rv traslados') || ruleComp.includes('rv traslados')
-
-    const pax = paxOverride !== null ? paxOverride : (projectedPax || 0)
-
+  const resetUnitWaterToAuto = useCallback((id: string) => {
     setUnits(prev => {
-      const totalSold = prev.reduce((sum, u) => sum + (Number(u.sold) || 0), 0)
-      const globalOcupationPct = pax > 0 ? (totalSold / pax) * 100 : 0
-
-      let hasChanges = false
-      const updated = prev.map(u => {
-        const soldNum = Number(u.sold) || 0
-        const libNum = Number(u.liberated) || 0
-
-        let expectedWater = 0
-        if (isCircus || isTerco) {
-          expectedWater = 0
-        } else if (isRock || isProxima) {
-          expectedWater = soldNum + libNum
-        } else if (isRV) {
-          expectedWater = soldNum + (globalOcupationPct >= 50 ? libNum : 0)
-        } else if (activeRule?.includes_water === false) {
-          expectedWater = 0
-        } else if (Boolean(activeRule?.is_mayorista)) {
-          expectedWater = soldNum + libNum
-        } else {
-          // Minorista por escala global
-          if (globalOcupationPct >= 50 && (activeRule?.tier_50_enabled ?? true)) {
-            expectedWater = soldNum + libNum
-          } else {
-            const coordiWater = (activeRule?.tier_10_enabled ?? true) && Boolean(activeRule?.tier_10_water) && globalOcupationPct >= 10 && libNum > 0 ? 1 : 0
-            expectedWater = soldNum + coordiWater
-          }
-        }
-        
-        if (u.water !== expectedWater) {
-          hasChanges = true
-          return { ...u, water: expectedWater }
-        }
-        return u
-      })
-
-      return hasChanges ? updated : prev
+      const cleared = prev.map(u => u.id === id ? { ...u, water_manual_override: false } : u)
+      return syncAutoWater(cleared)
     })
-  }, [activeRule, selectedCompany, projectedPax, paxOverride])
+  }, [syncAutoWater])
 
-  // --- Totals & Validation ---
+  // Recalcular agua automática si cambia la regla o el PAX global (SOLO en unidades sin water_manual_override)
+  useEffect(() => {
+    if (isFetchingData) return
+    setUnits(prev => {
+      const synced = syncAutoWater(prev)
+      const changed = synced.some((u, idx) => u.water !== prev[idx]?.water)
+      return changed ? synced : prev
+    })
+  }, [activeRule, projectedPax, paxOverride, isFetchingData, syncAutoWater])
+
+  // --- Totals & Validation (Hybrid Engine: Per-Unit + Global) ---
   const totals = useMemo(() => {
-    const consolidated = units.reduce((acc, u) => ({
-      sold: acc.sold + (Number(u.sold) || 0),
-      liberated: acc.liberated + (Number(u.liberated) || 0),
-      trad: acc.trad + (Number(u.traditional) || 0),
-      veg: acc.veg + (Number(u.vegetarian) || 0),
-      vegan: acc.vegan + (Number(u.vegana) || 0),
-      st: acc.st + (Number(u.sin_tacc) || 0),
-      water: acc.water + (Number(u.water) || 0)
-    }), { sold: 0, liberated: 0, trad: 0, veg: 0, vegan: 0, st: 0, water: 0 })
-
-    const unitsValidity = units.map(u => {
-      const sumCat = (Number(u.traditional) || 0) + (Number(u.vegetarian) || 0) + (Number(u.vegana) || 0) + (Number(u.sin_tacc) || 0)
-      const sumOp = (Number(u.sold) || 0) + (Number(u.liberated) || 0)
-      return { id: u.id, isValid: sumCat === sumOp }
-    })
-
-    const isRVTraslados = selectedCompany?.toLowerCase().includes("rv traslados") || activeRule?.company_name?.toLowerCase().includes("rv traslados")
-    const isProximaEstacion = selectedCompany?.toLowerCase().includes("proxima") || selectedCompany?.toLowerCase().includes("próxima") || activeRule?.company_name?.toLowerCase().includes("proxima") || activeRule?.company_name?.toLowerCase().includes("próxima")
-    const isValBus = selectedCompany?.toLowerCase().includes("valbus") || activeRule?.company_name?.toLowerCase().includes("valbus")
-    const isRockEnLasVenas = selectedCompany?.toLowerCase().includes("rock") || activeRule?.company_name?.toLowerCase().includes("rock")
-    const isTercoTour = selectedCompany?.toLowerCase().includes("terco") || activeRule?.company_name?.toLowerCase().includes("terco")
-    const isCircusTour = selectedCompany?.toLowerCase().includes("circus") || activeRule?.company_name?.toLowerCase().includes("circus")
-    const isMayorista = Boolean(activeRule?.is_mayorista) || isRockEnLasVenas || isTercoTour
-
     const pax = paxOverride !== null ? paxOverride : (projectedPax || 0)
-    const ocupationPct = pax > 0 ? (consolidated.sold / pax) * 100 : 0
-
-    let CupoGratis = 0
-    let SinTaccExcedentes = 0
-    let SinTaccFacturables = 0
-    let price_base = Number(activeRule?.price_base) || (isRVTraslados || isProximaEstacion ? 10000 : isValBus ? 8500 : isRockEnLasVenas ? 7000 : isTercoTour ? 6000 : 7000)
-    let price_sintacc_effective = Number(activeRule?.price_sintacc_base) || (isRVTraslados || isProximaEstacion ? 13000 : isValBus ? 10000 : price_base)
-    let price_sintacc_threshold = Number(activeRule?.price_sintacc_threshold) || Number(activeRule?.price_sintacc_base) || 10000
-
-    let amount = 0
-    let rvValidationErrors: string[] = []
-
-    // Dynamic scale settings from activeRule / localStorage
-    const tier10Enabled = activeRule?.tier_10_enabled ?? true
-    const tier10Water = Boolean(activeRule?.tier_10_water)
-    const tier30Enabled = activeRule?.tier_30_enabled ?? true
-    const tier50Enabled = activeRule?.tier_50_enabled ?? (!isTercoTour)
-    const tier70Enabled = activeRule?.tier_70_enabled ?? true
-    const tier70Bonus = activeRule?.tier_70_bonus !== undefined ? Number(activeRule.tier_70_bonus) : 10000
-    const commissionPerUnit = activeRule?.commission_per_unit !== undefined ? Number(activeRule.commission_per_unit) : 1000
-    const commissionAmount = (consolidated.sold * commissionPerUnit) + (tier70Enabled && ocupationPct >= 70 ? tier70Bonus : 0)
-
-    if (isMayorista) {
-      // MAYORISTA: Tripulación SIEMPRE liberada (1 a 3 por coche sin umbral de ocupación)
-      const commonViandas = consolidated.trad + consolidated.veg + consolidated.vegan
-
-      // Check if liberadas exceeds common viandas (Sin TACC cannot be liberated!)
-      if (consolidated.liberated > commonViandas) {
-        rvValidationErrors.push(
-          `Las viandas Sin TACC no pueden liberarse. Tenés ${consolidated.liberated} liberadas pero solo ${commonViandas} viandas comunes (Trad/Veg/Vegan) para absorberlas.`
-        )
-      }
-
-      const totalUnitsCount = units.length
-      const maxLiberadasAllowed = totalUnitsCount * 3
-
-      if (consolidated.liberated > maxLiberadasAllowed) {
-        rvValidationErrors.push(
-          `Se liberan únicamente tripulación (máximo 3 por coche: ${maxLiberadasAllowed} para ${totalUnitsCount} coche(s)). Tenés ${consolidated.liberated} asignadas.`
-        )
-      }
-
-      // Cupo Sin TACC % de tolerancia:
-      SinTaccFacturables = consolidated.st
-      const limitPct = activeRule?.sintacc_limit_pct !== undefined && activeRule?.sintacc_limit_pct !== null && activeRule?.sintacc_limit_pct !== "" 
-        ? Number(activeRule.sintacc_limit_pct) 
-        : 0
-      CupoGratis = limitPct > 0 ? Math.ceil(pax * (limitPct / 100)) : 0
-      SinTaccExcedentes = Math.max(0, SinTaccFacturables - CupoGratis)
-      const sinTaccEnCupo = Math.min(SinTaccFacturables, CupoGratis)
-
-      const commonFacturables = Math.max(0, commonViandas - consolidated.liberated)
-      amount = (commonFacturables * price_base) + 
-               (sinTaccEnCupo * (limitPct > 0 ? price_base : price_sintacc_effective)) + 
-               (SinTaccExcedentes * price_sintacc_threshold)
-
-    } else if (isRVTraslados || isProximaEstacion) {
-      const companyLabel = isProximaEstacion ? 'Próxima Estación' : 'RV Traslados'
-
-      // 1. Common viandas (Trad + Veg + Vegan)
-      const commonViandas = consolidated.trad + consolidated.veg + consolidated.vegan
-
-      // Check if liberadas exceeds common viandas (Sin TACC cannot be liberated!)
-      if (consolidated.liberated > commonViandas) {
-        rvValidationErrors.push(
-          `En ${companyLabel} las viandas Sin TACC no pueden liberarse ($${price_sintacc_effective.toLocaleString('es-AR')} c/u). Tenés ${consolidated.liberated} liberadas pero solo ${commonViandas} viandas comunes (Trad/Veg/Vegan) para absorberlas.`
-        )
-      }
-
-      // 2. Occupation scale limit:
-      const totalUnitsCount = units.length
-      let maxLiberadasAllowed = 0
-      if (tier30Enabled && ocupationPct >= 30) {
-        maxLiberadasAllowed = 3 * totalUnitsCount
-      } else if (tier10Enabled && ocupationPct >= 10) {
-        maxLiberadasAllowed = 1 * totalUnitsCount
-      }
-
-      if (consolidated.liberated > maxLiberadasAllowed) {
-        if (ocupationPct < 10) {
-          rvValidationErrors.push(
-            `Con ${ocupationPct.toFixed(1)}% de ocupación (<10%), ${companyLabel} no permite liberar viandas.`
-          )
-        } else {
-          rvValidationErrors.push(
-            `Con ${ocupationPct.toFixed(1)}% de ocupación (${consolidated.sold} vendidos de ${pax} pax proyectados), ${companyLabel} permite como máximo ${maxLiberadasAllowed} vianda(s) liberada(s) (máx. ${ocupationPct >= 30 ? '3' : '1'} por coche para ${totalUnitsCount} coche(s)). Tenés ${consolidated.liberated} asignada(s).`
-          )
-        }
-      }
-
-      const commonFacturables = Math.max(0, commonViandas - consolidated.liberated)
-      amount = (commonFacturables * price_base) + (consolidated.st * price_sintacc_effective)
-
-      SinTaccFacturables = consolidated.st
-      SinTaccExcedentes = 0
-      CupoGratis = 0
-
-    } else if (isValBus) {
-      // 1. Common viandas (Trad + Veg + Vegan)
-      const commonViandas = consolidated.trad + consolidated.veg + consolidated.vegan
-
-      // Check if liberadas exceeds common viandas (Sin TACC cannot be liberated!)
-      if (consolidated.liberated > commonViandas) {
-        rvValidationErrors.push(
-          `En ValBus las viandas Sin TACC no pueden liberarse ($${price_sintacc_effective.toLocaleString('es-AR')} c/u). Tenés ${consolidated.liberated} liberadas pero solo ${commonViandas} viandas comunes (Trad/Veg/Vegan) para absorberlas.`
-        )
-      }
-
-      // 2. Max 1 liberada per vehicle at >=10% occupation (no coordinators, driver only)
-      const totalUnitsCount = units.length
-      const maxLiberadasAllowed = (tier10Enabled && ocupationPct >= 10) ? totalUnitsCount : 0
-
-      if (consolidated.liberated > maxLiberadasAllowed) {
-        if (ocupationPct < 10) {
-          rvValidationErrors.push(
-            `Con ${ocupationPct.toFixed(1)}% de ocupación (<10%), ValBus no permite liberar viandas.`
-          )
-        } else {
-          rvValidationErrors.push(
-            `ValBus trabaja únicamente con chofer, permitiendo como máximo 1 vianda liberada por coche (${maxLiberadasAllowed} para ${totalUnitsCount} coche(s)). Tenés ${consolidated.liberated} asignada(s).`
-          )
-        }
-      }
-
-      const commonFacturables = Math.max(0, commonViandas - consolidated.liberated)
-      amount = (commonFacturables * price_base) + (consolidated.st * price_sintacc_effective)
-
-      SinTaccFacturables = consolidated.st
-      SinTaccExcedentes = 0
-      CupoGratis = 0
-
-    } else {
-      // Standard calculation for other companies
-      SinTaccFacturables = Math.max(0, consolidated.st - consolidated.liberated)
-      const limitPct = activeRule?.sintacc_limit_pct !== undefined && activeRule?.sintacc_limit_pct !== null && activeRule?.sintacc_limit_pct !== "" 
-        ? Number(activeRule.sintacc_limit_pct) 
-        : 0
-      CupoGratis = limitPct > 0 ? Math.ceil(pax * (limitPct / 100)) : 0
-      SinTaccExcedentes = Math.max(0, SinTaccFacturables - CupoGratis)
-
-      price_sintacc_effective = Number(activeRule?.special_sintacc_price) > 0
-        ? Number(activeRule.special_sintacc_price)
-        : Number(activeRule?.price_sintacc_base || price_base)
-
-      amount = (consolidated.sold * price_base) +
-        (SinTaccFacturables * (price_sintacc_effective - price_base)) +
-        (SinTaccExcedentes * (price_sintacc_threshold - price_sintacc_effective))
-    }
-
-    const allValid = unitsValidity.every(v => v.isValid) && 
-                     selectedEventId !== "" && 
-                     selectedCompany !== "" && 
-                     (rvValidationErrors.length === 0 || allowCommercialOverride)
-
-    return {
-      ...consolidated,
-      totalViandas: consolidated.sold + consolidated.liberated,
-      CupoGratis,
-      SinTaccExcedentes,
-      SinTaccFacturables,
-      amount,
-      commissionAmount,
-      commissionPerUnit,
-      tier10Enabled,
-      tier10Water,
-      tier30Enabled,
-      tier50Enabled,
-      tier70Enabled,
-      tier70Bonus,
-      allValid,
-      unitsValidity,
-      price_base,
-      price_sintacc_effective,
-      price_sintacc_threshold,
-      hasSpecialSinTaccPrice: Number(activeRule?.special_sintacc_price) > 0,
-      isRVTraslados,
-      isProximaEstacion,
-      isValBus,
-      isRockEnLasVenas,
-      isTercoTour,
-      isCircusTour,
-      isMayorista,
-      pax,
-      ocupationPct,
-      rvValidationErrors
-    }
-  }, [units, activeRule, projectedPax, paxOverride, selectedEventId, selectedCompany, allowCommercialOverride])
+    return evaluateCommercialRules({
+      rule: activeRule,
+      globalPax: pax,
+      units: buildUnitRuleInputs(units),
+      selectedEventId,
+      selectedCompany,
+      allowGlobalOverride: allowCommercialOverride,
+    })
+  }, [units, activeRule, projectedPax, paxOverride, selectedEventId, selectedCompany, allowCommercialOverride, buildUnitRuleInputs])
 
   // --- Save / Update ---
   const saveAll = async () => {
@@ -1015,9 +839,21 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
           qty: d.qty,
           note: d.obs
         }))
+        const cleanExtras = (u.extras || [])
+          .filter(ex => ex.name?.trim() && Number(ex.qty) > 0)
+          .map(ex => ({
+            product_id: ex.product_id || null,
+            name: ex.name.trim(),
+            category: ex.category || 'Extras',
+            qty: Number(ex.qty) || 0,
+            unit_price: Number(ex.unit_price) || 0,
+          }))
+        const unitExtrasAmount = cleanExtras.reduce((s, ex) => s + ex.qty * ex.unit_price, 0)
         return {
           header_id: headerId,
           unit_name: u.name,
+          vehicle_id: u.vehicle_id || null,
+          pax_projected: u.pax_projected != null && Number(u.pax_projected) > 0 ? Number(u.pax_projected) : null,
           sold_qty: u.sold,
           liberated_qty: u.liberated,
           traditional: u.traditional,
@@ -1025,10 +861,15 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
           vegana: u.vegana,
           sin_tacc: u.sin_tacc,
           water_qty: u.water,
+          water_manual_override: Boolean(u.water_manual_override),
+          liberated_override: Boolean(u.liberated_override),
+          exception_note: u.exception_note?.trim() || null,
           special_breakdown: breakdown.length > 0 ? JSON.stringify(breakdown) : null,
           traditional_special: breakdown.filter(b => b.type === 'traditional').reduce((a, b) => a + b.qty, 0),
           vegetarian_special: breakdown.filter(b => b.type === 'vegetarian').reduce((a, b) => a + b.qty, 0),
           vegana_special: breakdown.filter(b => b.type === 'vegana').reduce((a, b) => a + b.qty, 0),
+          extras_breakdown: cleanExtras,
+          extras_amount: unitExtrasAmount,
           observations: u.observations,
           recipe_trad_id: activeRule?.recipe_trad_id,
           recipe_veg_id: activeRule?.recipe_veg_id,
@@ -1038,7 +879,28 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
         }
       })
 
-      const { error: uErr } = await supabase.from('event_sales_units').insert(unitsToInsert)
+      let { error: uErr } = await supabase.from('event_sales_units').insert(unitsToInsert)
+      if (uErr && (
+        uErr.message?.includes('pax_projected') ||
+        uErr.message?.includes('water_manual_override') ||
+        uErr.message?.includes('liberated_override') ||
+        uErr.message?.includes('exception_note') ||
+        uErr.message?.includes('vehicle_id') ||
+        uErr.code === 'PGRST204'
+      )) {
+        const pre040Units = unitsToInsert.map(({ vehicle_id: _v, pax_projected: _p, water_manual_override: _w, liberated_override: _l, exception_note: _e, ...rest }) => rest)
+        const retry040 = await supabase.from('event_sales_units').insert(pre040Units)
+        uErr = retry040.error
+        if (uErr && uErr.message?.includes('extras_breakdown')) {
+          const pre039Units = pre040Units.map(({ extras_breakdown: _eb, extras_amount: _ea, ...rest }) => rest)
+          const retry039 = await supabase.from('event_sales_units').insert(pre039Units)
+          uErr = retry039.error
+        }
+      } else if (uErr && uErr.message?.includes('extras_breakdown')) {
+        const legacyUnitsToInsert = unitsToInsert.map(({ extras_breakdown: _eb, extras_amount: _ea, ...rest }) => rest)
+        const retryRes = await supabase.from('event_sales_units').insert(legacyUnitsToInsert)
+        uErr = retryRes.error
+      }
       if (uErr) throw uErr
 
       // DEDUCT STOCK FOR NEW UNITS
@@ -1051,34 +913,28 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
          event_id: selectedEventId,
          client_id: cId,
          vehicle_id: u.vehicle_id || null,
-         coordinator_id: u.coordinator_id || null
+         coordinator_id: u.coordinator_id || null,
+         pax_projected: u.pax_projected != null && Number(u.pax_projected) > 0 ? Number(u.pax_projected) : null,
       }))
       
-      if (busesToSave.length > 0) {
+      if (busesToSave.length > 0 && cId) {
          const { error: bErr } = await supabase.from('event_bus_assignments').insert(busesToSave)
-         if (bErr) throw bErr
+         if (bErr) {
+           if (bErr.message?.includes('pax_projected') || bErr.code === 'PGRST204') {
+             const legacyBuses = busesToSave.map(({ pax_projected: _p, ...rest }) => rest)
+             const { error: bRetryErr } = await supabase.from('event_bus_assignments').insert(legacyBuses)
+             if (bRetryErr) throw bRetryErr
+           } else {
+             throw bErr
+           }
+         }
       }
       
-      // ACTUALIZAR COMISIONES EN EL MAESTRO DE EVENTOS
-      if (selectedCompany?.toUpperCase().includes('RV TRASLADOS')) {
-        const totalSold = units.reduce((acc, u) => acc + (Number(u.sold) || 0), 0)
-        const pax = paxOverride !== null ? paxOverride : (projectedPax || 0)
-        const ocupationPct = pax > 0 ? (totalSold / pax) * 100 : 0
-        let commission = totalSold * 1000
-        if (ocupationPct >= 70) {
-          commission += 10000 // Bonus $10.000 por superar 70% ocupación
-        }
+      // ACTUALIZAR COMISIONES EN EL MAESTRO DE EVENTOS (usando motor híbrido)
+      if (activeRule && (Number(activeRule.commission_per_unit) > 0 || totals.commissionAmount > 0)) {
         await supabase
           .from('events_master')
-          .update({ commissions_cost: commission })
-          .eq('id', selectedEventId)
-      } else if (selectedCompany?.toUpperCase().includes('PROXIMA ESTACION') || selectedCompany?.toUpperCase().includes('PRÓXIMA ESTACIÓN')) {
-        // En Próxima Estación la comisión es $1.000 por vianda a la EMPRESA, SIN bonus al 70%
-        const totalSold = units.reduce((acc, u) => acc + (Number(u.sold) || 0), 0)
-        const commission = totalSold * 1000
-        await supabase
-          .from('events_master')
-          .update({ commissions_cost: commission })
+          .update({ commissions_cost: totals.commissionAmount })
           .eq('id', selectedEventId)
       }
 
@@ -1216,10 +1072,11 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
               🛒 Tienda Online Detectada
             </span>
             <h3 className="text-xl font-black uppercase tracking-tight">
-              {onlineSalesData.totalOrders} Pedidos Pagados ({onlineSalesData.totalViandas} Viandas Totales)
+              {onlineSalesData.totalOrders} Pedidos Pagados ({onlineSalesData.totalViandas} Viandas{onlineSalesData.totalExtrasQty > 0 ? ` + ${onlineSalesData.totalExtrasQty} Extras` : ''})
             </h3>
             <p className="text-xs font-semibold text-white/90">
               Desglose: 🥪 {onlineSalesData.trad} Tradicionales | 🥗 {onlineSalesData.veg} Veg | 🌾 {onlineSalesData.stacc} Sin TACC | 🌱 {onlineSalesData.vegan} Veganas
+              {onlineSalesData.totalExtrasQty > 0 && ` | 🍰 ${onlineSalesData.totalExtrasQty} Extras/Postres ($${Number(onlineSalesData.totalExtrasAmount || 0).toLocaleString('es-AR')})`}
             </p>
           </div>
 
@@ -1234,14 +1091,14 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
       )}
 
       {/* SECTION 1: EVENTO + EMPRESA */}
-      <div className="bg-white rounded-[2rem] p-8 shadow-sm border border-slate-200">
-        <div className="flex items-center justify-between mb-6 border-b pb-4">
+      <div className="bg-white rounded-2xl sm:rounded-[2rem] p-4 sm:p-6 md:p-8 shadow-sm border border-slate-200">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 sm:mb-6 border-b pb-4">
           <div className="flex items-center gap-2">
-            <ClipboardList className="text-indigo-500" />
-            <h2 className="text-xl font-bold text-slate-900">Selección de Evento</h2>
+            <ClipboardList className="text-indigo-500 shrink-0" />
+            <h2 className="text-lg sm:text-xl font-bold text-slate-900">Selección de Evento</h2>
           </div>
-          <label className="flex items-center gap-3 cursor-pointer group bg-slate-50 px-4 py-2 rounded-2xl border border-slate-100 hover:border-indigo-200 transition-all">
-             <div className="text-right">
+          <label className="flex items-center justify-between sm:justify-end gap-3 cursor-pointer group bg-slate-50 px-3.5 py-2 rounded-2xl border border-slate-100 hover:border-indigo-200 transition-all">
+             <div className="sm:text-right">
                 <p className={`text-[10px] font-black uppercase tracking-widest ${skipStock ? 'text-indigo-600' : 'text-slate-400'} transition`}>Carga Histórica</p>
                 <p className="text-[8px] font-bold text-slate-400 uppercase">No afecta stock actual</p>
              </div>
@@ -1343,30 +1200,71 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
 
         {/* Event Info Banner */}
         {selectedEvent && selectedCompany && (
-          <div className="mt-6 grid grid-cols-2 md:grid-cols-4 gap-4 p-4 bg-slate-50 rounded-2xl border border-slate-200">
-            <div>
-              <p className="text-[9px] font-bold text-slate-400 uppercase">PAX Proyectados (Editable)</p>
-              <input 
-                type="text" inputMode="numeric"
-                className="w-full bg-transparent text-2xl font-bold text-slate-900 outline-none border-b-2 border-transparent focus:border-indigo-500 transition-all [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                value={paxOverride !== null ? paxOverride : projectedPax}
-                onChange={e => setPaxOverride(parseInt(e.target.value.replace(/\D/g, '')) || 0)}
-                onFocus={e => e.target.select()}
-              />
-            </div>
-            <div>
-              <p className="text-[9px] font-bold text-slate-400 uppercase">Venue</p>
-              <p className="text-sm font-bold text-slate-700">{selectedEvent.venues?.name || "S/D"}</p>
-            </div>
-            {userRole !== 'cocina' && (
+          <div className="mt-6 space-y-3">
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 p-4 bg-slate-50 rounded-2xl border border-slate-200">
               <div>
-                <p className="text-[9px] font-bold text-slate-400 uppercase">Precio Sin TACC</p>
-                <p className="text-sm font-bold text-slate-700 flex items-center gap-1">
-                  {totals?.price_sintacc_effective ? `$${Number(totals.price_sintacc_effective).toLocaleString('es-AR')}` : '—'}
-                  {totals?.hasSpecialSinTaccPrice && (
-                    <span className="text-[8px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold uppercase">especial</span>
-                  )}
+                <p className="text-[9px] font-bold text-slate-400 uppercase">PAX Global (Referencia)</p>
+                <input 
+                  type="text" inputMode="numeric"
+                  className="w-full bg-transparent text-2xl font-bold text-slate-900 outline-none border-b-2 border-transparent focus:border-indigo-500 transition-all [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                  value={paxOverride !== null ? paxOverride : projectedPax}
+                  onChange={e => setPaxOverride(parseInt(e.target.value.replace(/\D/g, '')) || 0)}
+                  onFocus={e => e.target.select()}
+                />
+              </div>
+              <div>
+                <p className="text-[9px] font-bold text-slate-400 uppercase">Venue</p>
+                <p className="text-sm font-bold text-slate-700">{selectedEvent.venues?.name || "S/D"}</p>
+              </div>
+              {userRole !== 'cocina' && (
+                <div>
+                  <p className="text-[9px] font-bold text-slate-400 uppercase">Precio Sin TACC</p>
+                  <p className="text-sm font-bold text-slate-700 flex items-center gap-1">
+                    {totals?.price_sintacc_effective ? `$${Number(totals.price_sintacc_effective).toLocaleString('es-AR')}` : '—'}
+                    {totals?.hasSpecialSinTaccPrice && (
+                      <span className="text-[8px] bg-purple-100 text-purple-700 px-1.5 py-0.5 rounded font-bold uppercase">especial</span>
+                    )}
+                  </p>
+                </div>
+              )}
+              <div>
+                <p className="text-[9px] font-bold text-slate-400 uppercase">PAX en Micros</p>
+                <p className="text-sm font-black text-indigo-700">
+                  {totals.unitsWithPaxCount > 0
+                    ? `${totals.totalAssignedUnitPax} / ${totals.pax} PAX`
+                    : "Sin asignar aún"}
                 </p>
+                <p className="text-[10px] font-medium text-slate-400">
+                  {totals.unitsWithPaxCount}/{units.length} unidad(es) con PAX
+                </p>
+              </div>
+            </div>
+
+            {totals.unitsWithPaxCount > 0 && (
+              <div className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-2xl border text-xs font-bold ${
+                totals.paxDiff === 0
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : totals.paxDiff > 0
+                  ? 'bg-amber-50 border-amber-200 text-amber-800'
+                  : 'bg-indigo-50 border-indigo-200 text-indigo-800'
+              }`}>
+                <span className="flex items-center gap-1.5">
+                  <Users size={14} className="shrink-0" />
+                  {totals.paxDiff === 0
+                    ? `✓ Asignados ${totals.totalAssignedUnitPax} / ${totals.pax} PAX entre los ${totals.unitsWithPaxCount} micro(s).`
+                    : totals.paxDiff > 0
+                    ? `Asignados ${totals.totalAssignedUnitPax} / ${totals.pax} PAX — faltan ${totals.paxDiff} PAX por asignar en micros (el PAX global no se pisa automáticamente).`
+                    : `Asignados ${totals.totalAssignedUnitPax} / ${totals.pax} PAX (+${Math.abs(totals.paxDiff)} sobre el PAX global inicial).`}
+                </span>
+                {totals.paxDiff !== 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setPaxOverride(totals.totalAssignedUnitPax)}
+                    className="px-3 py-1 rounded-xl bg-white border border-current/25 hover:bg-slate-900 hover:text-white hover:border-slate-900 transition text-[10px] font-black uppercase tracking-wider cursor-pointer"
+                  >
+                    Ajustar global a {totals.totalAssignedUnitPax} PAX
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1457,37 +1355,65 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {units.map((u) => {
                 const validity = totals?.unitsValidity.find(v => v.id === u.id)
+                const unitEval = totals?.unitEvaluations?.[u.id]
                 // Filter dropdowns by Master selectedCompany
                 const selectedClientName = selectedCompany.toLowerCase()
                 const cRecord = clients.find((c: any) => c.name?.toLowerCase() === selectedClientName)
                 const clientId = cRecord?.id
                 const filteredVehicles = vehicles.filter((v: any) => v.client_id === clientId)
                 const filteredCoordinators = coordinators.filter((c: any) => c.company?.toLowerCase() === selectedClientName)
+                const selectedVehicle = filteredVehicles.find((v: any) => v.id === u.vehicle_id)
+                const hasUnitBlockingError = unitEval && (unitEval.sinTaccExceedsCommon || (unitEval.liberatedExceedsMax && !u.liberated_override))
+
                 return (
-                  <div key={u.id} className="bg-white rounded-[2rem] border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+                  <div key={u.id} className={`bg-white rounded-2xl sm:rounded-[2rem] border shadow-sm overflow-hidden flex flex-col ${hasUnitBlockingError ? 'border-rose-300 ring-2 ring-rose-100' : unitEval?.hasCourtesyOrException ? 'border-amber-300' : 'border-slate-200'}`}>
                     {/* Card Header */}
-                    <div className={`p-5 flex justify-between items-center ${validity?.isValid ? 'bg-emerald-50' : 'bg-rose-50'}`}>
-                      <div className="flex items-center gap-3">
-                        <div className={`w-3 h-3 rounded-full ${validity?.isValid ? 'bg-emerald-500' : 'bg-rose-500 animate-pulse'}`} />
+                    <div className={`p-4 sm:p-5 flex justify-between items-center gap-2 ${!validity?.isValid || hasUnitBlockingError ? 'bg-rose-50' : unitEval?.hasCourtesyOrException ? 'bg-amber-50/70' : 'bg-emerald-50'}`}>
+                      <div className="flex items-center gap-2.5 flex-1 min-w-0">
+                        <div className={`w-3 h-3 rounded-full shrink-0 ${!validity?.isValid || hasUnitBlockingError ? 'bg-rose-500 animate-pulse' : unitEval?.hasCourtesyOrException ? 'bg-amber-500' : 'bg-emerald-500'}`} />
                         <input
-                          className="bg-transparent font-bold text-slate-900 outline-none w-36"
+                          className="bg-transparent font-bold text-slate-900 outline-none flex-1 min-w-0 text-sm sm:text-base"
                           value={u.name}
                           onChange={e => updateUnit(u.id, 'name', e.target.value)} />
                       </div>
-                      <button onClick={() => removeUnit(u.id)} className="text-slate-400 hover:text-rose-500 transition">
-                        <Trash2 size={16} />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {unitEval && (
+                          <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg border whitespace-nowrap ${
+                            unitEval.hasOwnPax
+                              ? (unitEval.unitPct! >= 70
+                                ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                : unitEval.unitPct! >= 30
+                                ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                                : unitEval.unitPct! >= 10
+                                ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                                : 'bg-slate-100 text-slate-600 border-slate-200')
+                              : 'bg-white/80 text-slate-500 border-slate-200'
+                          }`} title={unitEval.hasOwnPax ? `Ocupación propia del micro: ${u.sold}/${unitEval.unitPax} PAX` : 'Sin PAX propio — usando % global como referencia'}>
+                            {unitEval.hasOwnPax ? `${unitEval.unitPct!.toFixed(0)}% · ${u.sold}/${unitEval.unitPax}` : 'PAX Global'}
+                          </span>
+                        )}
+                        <button onClick={() => removeUnit(u.id)} className="text-slate-400 hover:text-rose-500 transition shrink-0 p-1">
+                          <Trash2 size={16} />
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="p-6 space-y-6">
+                    <div className="p-4 sm:p-6 space-y-5 sm:space-y-6">
                       
-                      {/* Logística integrada */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-b pb-6 bg-slate-50 p-4 rounded-2xl border border-slate-100">
-                        <div className="space-y-1">
-                          <label className="text-[10px] font-medium text-slate-500 uppercase tracking-wider">Vehículo Físico</label>
+                      {/* Logística integrada + PAX propio del micro */}
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 border-b pb-5 bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                        <div className="sm:col-span-5 space-y-1">
+                          <div className="flex items-center justify-between gap-1">
+                            <label className="text-[10px] font-medium text-slate-500 uppercase tracking-wider">Vehículo Físico</label>
+                            {unitEval && (
+                              <span className={`text-[8px] font-black px-1.5 py-0.5 rounded uppercase ${unitEval.isTrafic ? 'bg-amber-100 text-amber-700' : 'bg-slate-200/80 text-slate-600'}`}>
+                                {unitEval.vehicleCapLabel}
+                              </span>
+                            )}
+                          </div>
                           <div className="flex gap-1">
                             <select
-                              className="flex-1 px-3 py-2.5 bg-white border border-slate-200 rounded-xl outline-none font-bold text-slate-700 text-xs focus:border-indigo-400 transition"
+                              className="flex-1 min-w-0 px-2.5 py-2.5 bg-white border border-slate-200 rounded-xl outline-none font-bold text-slate-700 text-xs focus:border-indigo-400 transition"
                               value={u.vehicle_id}
                               onChange={e => updateUnit(u.id, 'vehicle_id', e.target.value)}
                             >
@@ -1498,16 +1424,16 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                                 </option>
                               ))}
                             </select>
-                            <button type="button" onClick={() => setFleetModal(true)} className="px-3 bg-white border border-slate-200 text-slate-400 rounded-xl hover:bg-slate-50 transition">
+                            <button type="button" onClick={() => setFleetModal(true)} className="px-2.5 bg-white border border-slate-200 text-slate-400 rounded-xl hover:bg-slate-50 transition shrink-0">
                               <Plus size={14} />
                             </button>
                           </div>
                         </div>
-                        <div className="space-y-1">
+                        <div className="sm:col-span-4 space-y-1">
                           <label className="text-[10px] font-medium text-slate-500 uppercase tracking-wider">Coordinador M.</label>
                           <div className="flex gap-1">
                             <select
-                              className="flex-1 px-3 py-2.5 bg-white border border-slate-200 rounded-xl outline-none font-bold text-slate-700 text-xs focus:border-indigo-400 transition"
+                              className="flex-1 min-w-0 px-2.5 py-2.5 bg-white border border-slate-200 rounded-xl outline-none font-bold text-slate-700 text-xs focus:border-indigo-400 transition"
                               value={u.coordinator_id}
                               onChange={e => updateUnit(u.id, 'coordinator_id', e.target.value)}
                             >
@@ -1518,25 +1444,157 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                                 </option>
                               ))}
                             </select>
-                            <button type="button" onClick={() => setCoordModal(true)} className="px-3 bg-white border border-slate-200 text-slate-400 rounded-xl hover:bg-slate-50 transition">
+                            <button type="button" onClick={() => setCoordModal(true)} className="px-2.5 bg-white border border-slate-200 text-slate-400 rounded-xl hover:bg-slate-50 transition shrink-0">
                               <Plus size={14} />
                             </button>
                           </div>
                         </div>
+                        <div className="sm:col-span-3 space-y-1">
+                          <label className="text-[10px] font-black text-indigo-600 uppercase tracking-wider flex items-center gap-1">
+                            <Users size={10} /> PAX Micro
+                          </label>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            placeholder={selectedVehicle?.capacity ? String(selectedVehicle.capacity) : "Global"}
+                            title="Pasajeros de este micro (opcional; no pisa el PAX global)"
+                            className="w-full px-2.5 py-2 bg-indigo-50/50 border border-indigo-200 rounded-xl text-center font-black text-sm text-indigo-900 placeholder:text-slate-300 outline-none focus:bg-white focus:border-indigo-500 transition"
+                            value={u.pax_projected != null && u.pax_projected > 0 ? u.pax_projected : ''}
+                            onChange={e => {
+                              const parsed = parseInt(e.target.value.replace(/\D/g, ''), 10)
+                              updateUnit(u.id, 'pax_projected', parsed > 0 ? parsed : null)
+                            }}
+                            onFocus={e => e.target.select()}
+                          />
+                        </div>
                       </div>
 
                       {/* Operatividad */}
-                      <div className="grid grid-cols-2 gap-4 border-b pb-6">
-                        {['sold', 'liberated'].map(field => (
-                          <div key={field} className="space-y-1">
-                            <label className="text-[9px] font-bold text-slate-400 uppercase">{field === 'sold' ? 'Vendidos' : 'Liberados'}</label>
-                            <input type="text" inputMode="numeric"
-                              className="w-full p-3 bg-slate-50 border border-slate-100 rounded-xl text-center font-bold text-lg [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                              value={(u as any)[field]}
-                              onChange={e => updateUnit(u.id, field as any, parseInt(e.target.value.replace(/\D/g, '')) || 0)}
-                              onFocus={e => e.target.select()} />
+                      <div className="space-y-3 border-b pb-5">
+                        <div className="grid grid-cols-2 gap-4">
+                          {['sold', 'liberated'].map(field => (
+                            <div key={field} className="space-y-1">
+                              <div className="flex items-center justify-between">
+                                <label className="text-[9px] font-bold text-slate-400 uppercase">{field === 'sold' ? 'Vendidos' : 'Liberados'}</label>
+                                {field === 'liberated' && unitEval && (
+                                  <span className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
+                                    unitEval.liberatedExceedsMax
+                                      ? (u.liberated_override ? 'bg-amber-100 text-amber-700' : 'bg-rose-100 text-rose-700')
+                                      : 'bg-slate-100 text-slate-500'
+                                  }`}>
+                                    Tope: {unitEval.maxLiberatedAllowed}
+                                  </span>
+                                )}
+                              </div>
+                              <input type="text" inputMode="numeric"
+                                className={`w-full p-3 border rounded-xl text-center font-bold text-lg [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${
+                                  field === 'liberated' && unitEval?.liberatedExceedsMax && !u.liberated_override
+                                    ? 'bg-rose-50 border-rose-300 text-rose-700'
+                                    : field === 'liberated' && u.liberated_override
+                                    ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                    : 'bg-slate-50 border-slate-100'
+                                }`}
+                                value={(u as any)[field]}
+                                onChange={e => updateUnit(u.id, field as any, parseInt(e.target.value.replace(/\D/g, '')) || 0)}
+                                onFocus={e => e.target.select()} />
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Semáforo Comercial de este Micro */}
+                        {unitEval && userRole !== 'cocina' && (
+                          <div className="bg-slate-50/90 border border-slate-200/80 rounded-xl p-2.5 space-y-2">
+                            {totals.isMayorista ? (
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                                <span className="font-black text-purple-700 uppercase">Régimen Mayorista</span>
+                                <span className="font-bold text-slate-600">
+                                  Tope tripulación: {unitEval.maxLiberatedAllowed} ({unitEval.vehicleCapLabel})
+                                </span>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {totals.tier10Enabled && (
+                                    <span className={`text-[9px] font-black px-2 py-0.5 rounded-md border ${
+                                      unitEval.tier10Reached
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : 'bg-white text-slate-400 border-slate-200'
+                                    }`}>
+                                      {unitEval.tier10Reached ? '✓' : '○'} 10% Coordi ({unitEval.tier10UsesUnit ? 'Micro' : 'Global'})
+                                    </span>
+                                  )}
+                                  {totals.tier30Enabled && (
+                                    <span className={`text-[9px] font-black px-2 py-0.5 rounded-md border ${
+                                      unitEval.tier30Reached
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : 'bg-white text-slate-400 border-slate-200'
+                                    }`}>
+                                      {unitEval.tier30Reached ? '✓' : '○'} 30% Chofer ({unitEval.tier30UsesUnit ? 'Micro' : 'Global'})
+                                    </span>
+                                  )}
+                                  {totals.tier50Enabled && (
+                                    <span className={`text-[9px] font-black px-2 py-0.5 rounded-md border ${
+                                      unitEval.tier50Reached
+                                        ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                        : 'bg-white text-slate-400 border-slate-200'
+                                    }`}>
+                                      {unitEval.tier50Reached ? '✓' : '○'} 50% Aguas ({unitEval.tier50UsesUnit ? 'Micro' : 'Global'})
+                                    </span>
+                                  )}
+                                  {totals.tier70Enabled && (
+                                    <span className={`text-[9px] font-black px-2 py-0.5 rounded-md border ${
+                                      unitEval.tier70Reached
+                                        ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                        : 'bg-white text-slate-500 border-slate-200'
+                                    }`}>
+                                      {unitEval.tier70Reached
+                                        ? `★ Bono 70% (+$${totals.tier70Bonus.toLocaleString('es-AR')})`
+                                        : unitEval.viandasMissingFor70 !== null
+                                        ? `○ 70%: faltan ${unitEval.viandasMissingFor70} v. (${unitEval.tier70UsesUnit ? 'Micro' : 'Global'})`
+                                        : `○ 70% (${totals.tier70Scope === 'per_unit' ? 'Micro' : 'Global'})`}
+                                    </span>
+                                  )}
+                                </div>
+                                {!unitEval.hasOwnPax && (totals.tier10Scope === 'per_unit' || totals.tier30Scope === 'per_unit' || totals.tier50Scope === 'per_unit' || (totals.tier70Enabled && totals.tier70Scope === 'per_unit')) && (
+                                  <p className="text-[9px] font-semibold text-slate-500 italic">
+                                    Cargá el PAX de este micro para evaluar su % individual (hoy usa {totals.ocupationPct.toFixed(1)}% global).
+                                  </p>
+                                )}
+                              </>
+                            )}
+
+                            {/* Botón de cortesía / excepción comercial de liberados POR MICRO */}
+                            {(unitEval.liberatedExceedsMax || u.liberated_override) && (
+                              <div className={`flex flex-wrap items-center justify-between gap-2 pt-2 border-t ${
+                                u.liberated_override ? 'border-amber-200 text-amber-800' : 'border-rose-200 text-rose-700'
+                              }`}>
+                                <span className="text-[10px] font-bold">
+                                  {u.liberated_override
+                                    ? `⚡ Cortesía autorizada (${u.liberated} lib. vs tope ${unitEval.maxLiberatedAllowed})`
+                                    : `Excede tope (${u.liberated} > ${unitEval.maxLiberatedAllowed} en ${unitEval.vehicleCapLabel})`}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => updateUnit(u.id, 'liberated_override', !u.liberated_override)}
+                                  className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider transition cursor-pointer flex items-center gap-1 ${
+                                    u.liberated_override
+                                      ? 'bg-amber-600 text-white hover:bg-amber-700'
+                                      : 'bg-rose-600 text-white hover:bg-rose-700'
+                                  }`}
+                                >
+                                  {u.liberated_override ? <CheckCircle2 size={12} /> : <Unlock size={12} />}
+                                  {u.liberated_override ? 'Cortesía Activa' : 'Autorizar Cortesía'}
+                                </button>
+                              </div>
+                            )}
+
+                            {unitEval.sinTaccExceedsCommon && (
+                              <div className="pt-2 border-t border-rose-200 text-[10px] font-bold text-rose-700">
+                                ⚠ Las viandas Sin TACC no pueden liberarse ({u.liberated} lib. vs {(u.traditional + u.vegetarian + u.vegana)} comunes).
+                              </div>
+                            )}
                           </div>
-                        ))}
+                        )}
                       </div>
 
                       {/* Categories */}
@@ -1575,16 +1633,57 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
 
                       {/* Water & Specials */}
                       <div className="space-y-4 pt-4 border-t">
-                        <div className="flex justify-between items-center">
-                          <label className="text-[10px] font-medium text-slate-500 uppercase tracking-wider">
-                            {(totals?.isTercoTour || totals?.isCircusTour) ? 'Agua (No incluida)' : `Agua Sugerida${activeRule?.includes_water ? ' (V+L)' : ''}`}
-                          </label>
-                          <input type="text" inputMode="numeric"
-                            disabled={totals?.isTercoTour || totals?.isCircusTour}
-                            className={`w-20 p-2 rounded-xl text-center font-bold [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${(totals?.isTercoTour || totals?.isCircusTour) ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed' : 'bg-indigo-50 border border-indigo-100 text-indigo-700'}`}
-                            value={(totals?.isTercoTour || totals?.isCircusTour) ? 0 : u.water}
-                            onChange={e => updateUnit(u.id, 'water', parseInt(e.target.value.replace(/\D/g, '')) || 0)}
-                            onFocus={e => e.target.select()} />
+                        <div className="space-y-2">
+                          <div className="flex justify-between items-center gap-2">
+                            <div>
+                              <label className="text-[10px] font-medium text-slate-500 uppercase tracking-wider block">
+                                {!activeRule?.water_on_sold
+                                  ? 'Agua (No incluida por regla)'
+                                  : `Agua ${u.water_manual_override ? '(Cortesía manual)' : `(Sugerida: ${unitEval?.suggestedWater ?? u.water})`}`}
+                              </label>
+                              {u.water_manual_override ? (
+                                <div className="flex items-center gap-1.5 mt-1">
+                                  <span className="text-[9px] font-black bg-amber-100 text-amber-800 px-2 py-0.5 rounded-md uppercase flex items-center gap-1">
+                                    <Sparkles size={10} /> Cortesía / Manual bloqueada
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => resetUnitWaterToAuto(u.id)}
+                                    className="text-[9px] font-bold text-indigo-600 hover:underline flex items-center gap-0.5 cursor-pointer"
+                                  >
+                                    <RotateCcw size={10} /> Restaurar auto ({unitEval?.suggestedWater ?? 0})
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-[9px] text-slate-400">
+                                  {!activeRule?.water_on_sold
+                                    ? 'Editá el número si querés regalar bebidas por cortesía.'
+                                    : 'Cálculo automático según regla. Al editar queda bloqueado como cortesía.'}
+                                </span>
+                              )}
+                            </div>
+                            <input type="text" inputMode="numeric"
+                              className={`w-20 p-2 rounded-xl text-center font-bold shrink-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${
+                                u.water_manual_override
+                                  ? 'bg-amber-50 border-2 border-amber-400 text-amber-900'
+                                  : !activeRule?.water_on_sold
+                                  ? 'bg-slate-50 border border-slate-200 text-slate-500'
+                                  : 'bg-indigo-50 border border-indigo-100 text-indigo-700'
+                              }`}
+                              value={u.water}
+                              onChange={e => updateUnit(u.id, 'water', parseInt(e.target.value.replace(/\D/g, '')) || 0)}
+                              onFocus={e => e.target.select()} />
+                          </div>
+
+                          {(u.water_manual_override || u.liberated_override) && (
+                            <input
+                              type="text"
+                              placeholder="Motivo de cortesía / excepción comercial (ej: autorizado con Ricardo)..."
+                              className="w-full px-3 py-2 bg-amber-50/70 border border-amber-200 rounded-xl text-[11px] font-medium text-amber-900 placeholder:text-amber-500/70 outline-none focus:bg-white focus:border-amber-400"
+                              value={u.exception_note}
+                              onChange={e => updateUnit(u.id, 'exception_note', e.target.value)}
+                            />
+                          )}
                         </div>
 
                         {/* Special Orders */}
@@ -1625,6 +1724,128 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                               </button>
                             </div>
                           ))}
+
+                          {/* Extras / Postres (Bulto aparte - NO suma a viandas ni comisiones RV) */}
+                          <div className="space-y-2.5 pt-3 border-t border-amber-100">
+                            <div className="flex justify-between items-center text-amber-700 border-b border-amber-100 pb-2">
+                              <div>
+                                <label className="text-[10px] font-black uppercase tracking-wider">
+                                  🍰 Extras / Postres (Bulto aparte)
+                                </label>
+                                <span className="block text-[9px] text-slate-400 font-medium">
+                                  No afecta viandas, agua ni comisión RV. Sí suma a Tesorería.
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const firstCat = catalogExtras[0]
+                                  updateUnit(u.id, 'extras', [
+                                    ...(u.extras || []),
+                                    {
+                                      id: crypto.randomUUID(),
+                                      product_id: firstCat?.id || null,
+                                      name: firstCat?.name || '',
+                                      category: firstCat?.category || 'Postres',
+                                      qty: 1,
+                                      unit_price: Number(firstCat?.default_price) || 0,
+                                    }
+                                  ])
+                                }}
+                                className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-lg transition text-[10px] font-black flex items-center gap-1 cursor-pointer"
+                              >
+                                <Plus size={12} /> Extra
+                              </button>
+                            </div>
+
+                            {(u.extras || []).map(ex => (
+                              <div key={ex.id} className="grid grid-cols-12 items-center gap-1 bg-amber-50/50 rounded-xl border border-amber-200/70 p-1.5">
+                                <div className="col-span-6">
+                                  {catalogExtras.length > 0 ? (
+                                    <select
+                                      className="w-full bg-white text-[10px] font-bold px-2 h-8 rounded-lg border border-amber-200/60 outline-none text-slate-800"
+                                      value={ex.product_id || '__CUSTOM__'}
+                                      onChange={e => {
+                                        const val = e.target.value
+                                        if (val === '__CUSTOM__') {
+                                          updateUnit(u.id, 'extras', (u.extras || []).map(row => row.id === ex.id ? { ...row, product_id: null } : row))
+                                        } else {
+                                          const picked = catalogExtras.find(c => c.id === val)
+                                          if (picked) {
+                                            updateUnit(u.id, 'extras', (u.extras || []).map(row => row.id === ex.id ? {
+                                              ...row,
+                                              product_id: picked.id,
+                                              name: picked.name,
+                                              category: picked.category,
+                                              unit_price: Number(picked.default_price) || row.unit_price,
+                                            } : row))
+                                          }
+                                        }
+                                      }}
+                                    >
+                                      {catalogExtras.map(c => (
+                                        <option key={c.id} value={c.id}>{c.name} ({c.category})</option>
+                                      ))}
+                                      <option value="__CUSTOM__">Otro (manual)...</option>
+                                    </select>
+                                  ) : (
+                                    <input
+                                      placeholder="Nombre extra (ej: Cuadrado 8x8)"
+                                      className="w-full bg-white text-[10px] font-bold px-2 h-8 rounded-lg border border-amber-200/60 outline-none text-slate-800"
+                                      value={ex.name}
+                                      onChange={e => updateUnit(u.id, 'extras', (u.extras || []).map(row => row.id === ex.id ? { ...row, name: e.target.value } : row))}
+                                    />
+                                  )}
+                                  {!ex.product_id && catalogExtras.length > 0 && (
+                                    <input
+                                      placeholder="Nombre extra..."
+                                      className="mt-1 w-full bg-white text-[10px] font-bold px-2 h-7 rounded-lg border border-amber-200/60 outline-none text-slate-800"
+                                      value={ex.name}
+                                      onChange={e => updateUnit(u.id, 'extras', (u.extras || []).map(row => row.id === ex.id ? { ...row, name: e.target.value } : row))}
+                                    />
+                                  )}
+                                </div>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  title="Cantidad"
+                                  className="col-span-2 bg-white text-center font-black text-amber-800 text-xs h-8 rounded-lg border border-amber-200/60 outline-none"
+                                  value={ex.qty || 0}
+                                  onChange={e => updateUnit(u.id, 'extras', (u.extras || []).map(row => row.id === ex.id ? { ...row, qty: parseInt(e.target.value.replace(/\D/g, '')) || 0 } : row))}
+                                  onFocus={e => e.target.select()}
+                                />
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  title="Precio unitario ($)"
+                                  className="col-span-3 bg-white text-right font-bold text-slate-700 text-[11px] px-2 h-8 rounded-lg border border-amber-200/60 outline-none"
+                                  value={ex.unit_price || 0}
+                                  onChange={e => updateUnit(u.id, 'extras', (u.extras || []).map(row => row.id === ex.id ? { ...row, unit_price: parseInt(e.target.value.replace(/\D/g, '')) || 0 } : row))}
+                                  onFocus={e => e.target.select()}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => updateUnit(u.id, 'extras', (u.extras || []).filter(row => row.id !== ex.id))}
+                                  className="col-span-1 h-8 flex items-center justify-center text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition cursor-pointer"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            ))}
+
+                            {(u.extras || []).length > 0 && (
+                              <div className="flex justify-between items-center text-[10px] font-black text-amber-800 bg-amber-50 px-2.5 py-1.5 rounded-lg">
+                                <span>
+                                  Total extras micro: {(u.extras || []).reduce((s, e) => s + (Number(e.qty) || 0), 0)} u.
+                                </span>
+                                {userRole !== 'cocina' && (
+                                  <span>
+                                    ${(u.extras || []).reduce((s, e) => s + (Number(e.qty) || 0) * (Number(e.unit_price) || 0), 0).toLocaleString('es-AR')}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
 
                           <div className="space-y-1">
                             <label className="text-[9px] font-bold text-slate-400 uppercase">Observaciones Generales</label>
@@ -1712,15 +1933,20 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                   {message?.text}
                 </div>
               )}
-              <div className="flex flex-col md:flex-row items-center justify-between gap-6">
-                <div className="flex items-center gap-6">
+              <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4 sm:gap-6">
+                <div className="flex flex-wrap items-center justify-between md:justify-start gap-4 sm:gap-6">
                   <div>
                     <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">
                       {userRole === 'cocina' ? 'Total Viandas' : 'Total a Liquidar'}
                     </p>
-                    <p className="text-3xl font-bold text-slate-900">
+                    <p className="text-2xl sm:text-3xl font-bold text-slate-900">
                       {userRole === 'cocina' ? `${totals?.totalViandas || 0} u.` : `$${totals?.amount.toLocaleString("es-AR")}`}
                     </p>
+                    {userRole !== 'cocina' && (totals?.totalExtrasAmount || 0) > 0 && (
+                      <p className="text-[10px] font-bold text-amber-700 mt-0.5">
+                        Viandas ${(totals?.viandasAmount || 0).toLocaleString("es-AR")} + Extras ${(totals?.totalExtrasAmount || 0).toLocaleString("es-AR")} ({totals?.totalExtrasQty} u.)
+                      </p>
+                    )}
                   </div>
                   <div className="h-10 w-px bg-slate-200 hidden md:block" />
                   <div>
@@ -1735,10 +1961,10 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-3 w-full md:w-auto">
+                <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 w-full md:w-auto">
                   {savedHeaderId && (
                      <button onClick={handleDelete} disabled={loading}
-                       className="px-5 py-2.5 rounded-xl border-2 border-rose-100 text-rose-500 font-bold hover:bg-rose-50 transition flex items-center gap-2 text-sm">
+                       className="w-full sm:w-auto justify-center px-4 py-2.5 rounded-xl border-2 border-rose-100 text-rose-500 font-bold hover:bg-rose-50 transition flex items-center gap-2 text-xs sm:text-sm cursor-pointer">
                        <Trash2 size={16} /> ELIMINAR CARGA
                      </button>
                   )}
@@ -1747,14 +1973,14 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                     type="button"
                     onClick={() => handlePrint('all')}
                     disabled={downloadingPdf !== null}
-                    className="px-5 py-3 bg-slate-900 hover:bg-slate-800 text-white font-extrabold rounded-xl transition flex items-center justify-center text-xs uppercase tracking-wider shadow-md gap-2 cursor-pointer active:scale-95 disabled:opacity-50"
+                    className="w-full sm:w-auto px-4 py-3 bg-slate-900 hover:bg-slate-800 text-white font-extrabold rounded-xl transition flex items-center justify-center text-xs uppercase tracking-wider shadow-md gap-2 cursor-pointer active:scale-95 disabled:opacity-50"
                     title="Descargar directamente el Pack Completo (Remito + Planilla de Pasajeros) en PDF"
                   >
                     {downloadingPdf ? <Loader2 size={16} className="animate-spin text-white" /> : <Printer size={16} />}
                     <span>{downloadingPdf ? 'Generando PDF...' : 'Pack Completo PDF'}</span>
                   </button>
                   <button onClick={saveAll} disabled={!totals?.allValid || loading}
-                    className={`px-8 py-3 rounded-xl font-black text-sm transition-all flex items-center justify-center gap-2 shadow-lg ${totals?.allValid ? 'bg-emerald-600 text-white hover:bg-emerald-500 hover:shadow-emerald-600/30 hover:-translate-y-0.5' : 'bg-slate-200 text-slate-400 cursor-not-allowed shadow-none'}`}>
+                    className={`w-full sm:w-auto px-6 py-3 rounded-xl font-black text-xs sm:text-sm transition-all flex items-center justify-center gap-2 shadow-lg cursor-pointer ${totals?.allValid ? 'bg-emerald-600 text-white hover:bg-emerald-500 hover:shadow-emerald-600/30 hover:-translate-y-0.5' : 'bg-slate-200 text-slate-400 cursor-not-allowed shadow-none'}`}>
                     {loading ? <Loader2 className="animate-spin" size={18} /> : <Save size={18} />}
                     {loading ? 'GUARDANDO...' : (savedHeaderId ? 'ACTUALIZAR CARGA' : 'GUARDAR Y CONFIRMAR')}
                   </button>
@@ -1764,8 +1990,8 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
           </div>
 
           {/* Sidebar */}
-          <div className="w-full lg:w-[380px] flex flex-col gap-6 sticky top-24">
-            <div className="bg-[#1e293b] text-white p-8 rounded-[3rem] shadow-2xl space-y-6">
+          <div className="w-full lg:w-[380px] flex flex-col gap-6 lg:sticky lg:top-24">
+            <div className="bg-[#1e293b] text-white p-5 sm:p-8 rounded-3xl sm:rounded-[3rem] shadow-2xl space-y-5 sm:space-y-6">
               <div className="flex items-center gap-3 border-b border-white/10 pb-4">
                 <Calculator className="text-indigo-400" />
                 <h2 className="text-xl font-bold">{userRole === 'cocina' ? 'Resumen de Viandas' : 'Liquidación Global'}</h2>
@@ -1798,17 +2024,27 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                       </div>
 
                       {/* Ocupación */}
-                      <div className="flex justify-between">
-                        <span className="text-white/60">Ocupación Pax</span>
-                        <span className="font-bold text-white">
-                          {totals.ocupationPct.toFixed(1)}% ({totals.sold} / {totals.pax})
-                        </span>
+                      <div className="space-y-1">
+                        <div className="flex justify-between">
+                          <span className="text-white/60">Ocupación Global</span>
+                          <span className="font-bold text-white">
+                            {totals.ocupationPct.toFixed(1)}% ({totals.sold} / {totals.pax})
+                          </span>
+                        </div>
+                        {totals.unitsWithPaxCount > 0 && (
+                          <div className="flex justify-between text-[10px]">
+                            <span className="text-white/50">PAX en micros</span>
+                            <span className="font-bold text-indigo-300">
+                              {totals.totalAssignedUnitPax} / {totals.pax} ({totals.unitsWithPaxCount}/{units.length} u.)
+                            </span>
+                          </div>
+                        )}
                       </div>
 
-                      {/* Escala de Liberados & Bonificaciones */}
+                      {/* Escala de Liberados & Bonificaciones (Híbrida) */}
                       <div className="bg-black/30 p-2.5 rounded-xl space-y-1.5 border border-white/5">
                         <div className="text-[9px] font-black uppercase text-indigo-400 tracking-wider mb-1">
-                          {totals.isMayorista ? 'Régimen Mayorista' : 'Escala Comercial Alcanzada'}
+                          {totals.isMayorista ? 'Régimen Mayorista' : 'Escala Comercial (Híbrida)'}
                         </div>
 
                         {totals.isMayorista ? (
@@ -1821,7 +2057,9 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                                 SIEMPRE LIBERADA
                               </span>
                             </div>
-                            <p className="text-[9px] text-white/50">Hasta 3 viandas (choferes + coordis) por coche incluidas.</p>
+                            <p className="text-[9px] text-white/50">
+                              Tope: {activeRule.max_liberated_micro} (Micro/Minibus) · {activeRule.max_liberated_trafic} (Trafic/Combi).
+                            </p>
                             
                             <div className="flex justify-between items-center pt-1 border-t border-white/5">
                               <span className="text-white/70">Cupo Sin TACC ({activeRule.sintacc_limit_pct !== undefined && activeRule.sintacc_limit_pct !== null ? activeRule.sintacc_limit_pct : 0}%):</span>
@@ -1829,77 +2067,105 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                             </div>
                           </div>
                         ) : (
-                          <>
-                            {/* 10% Venta */}
-                            {totals.tier10Enabled && (
-                              <div className="flex justify-between items-center text-[10px]">
-                                <span className="text-white/70 flex items-center gap-1">
-                                  {totals.ocupationPct >= 10 ? (
-                                    <span className="text-emerald-400 font-bold">✓ 10% Venta:</span>
-                                  ) : (
-                                    <span className="text-white/40">○ 10% Venta:</span>
-                                  )}
-                                  <span>Libera Coordi ({totals.tier10Water ? 'Vianda + Agua' : 'Solo Vianda'})</span>
-                                </span>
-                                <span className={`font-bold ${totals.ocupationPct >= 10 ? 'text-emerald-400' : 'text-white/40'}`}>
-                                  {totals.ocupationPct >= 10 ? '1 vianda' : 'Bloqueado'}
-                                </span>
-                              </div>
-                            )}
+                          (() => {
+                            const evalList = Object.values(totals.unitEvaluations || {})
+                            const n10 = evalList.filter(e => e.tier10Reached).length
+                            const n30 = evalList.filter(e => e.tier30Reached).length
+                            const n50 = evalList.filter(e => e.tier50Reached).length
+                            const totalU = evalList.length
+                            return (
+                              <>
+                                {/* 10% Venta */}
+                                {totals.tier10Enabled && (
+                                  <div className="flex justify-between items-center text-[10px] gap-1">
+                                    <span className="text-white/70 flex items-center gap-1 min-w-0">
+                                      <span className={n10 > 0 ? 'text-emerald-400 font-bold' : 'text-white/40'}>
+                                        {n10 > 0 ? '✓' : '○'} 10%:
+                                      </span>
+                                      <span className="truncate">Coordi</span>
+                                      <span className="text-[8px] px-1 py-0.2 rounded bg-white/10 text-indigo-200 uppercase font-black shrink-0">
+                                        {totals.tier10Scope === 'per_unit' ? 'Micro' : 'Global'}
+                                      </span>
+                                    </span>
+                                    <span className={`font-bold shrink-0 ${n10 > 0 ? 'text-emerald-400' : 'text-white/40'}`}>
+                                      {totals.tier10Scope === 'per_unit'
+                                        ? `${n10}/${totalU} micro(s)`
+                                        : (totals.ocupationPct >= 10 ? `Máx ${activeRule.max_liberated_tier10}` : 'Bloqueado')}
+                                    </span>
+                                  </div>
+                                )}
 
-                            {/* 30% Venta */}
-                            {totals.tier30Enabled && (
-                              <div className="flex justify-between items-center text-[10px]">
-                                <span className="text-white/70 flex items-center gap-1">
-                                  {totals.ocupationPct >= 30 ? (
-                                    <span className="text-emerald-400 font-bold">✓ 30% Venta:</span>
-                                  ) : (
-                                    <span className="text-white/40">○ 30% Venta:</span>
-                                  )}
-                                  <span>Libera Chofer/es</span>
-                                </span>
-                                <span className={`font-bold ${totals.ocupationPct >= 30 ? 'text-emerald-400' : 'text-white/40'}`}>
-                                  {totals.ocupationPct >= 30 ? '1-2 viandas' : 'Bloqueado'}
-                                </span>
-                              </div>
-                            )}
+                                {/* 30% Venta */}
+                                {totals.tier30Enabled && (
+                                  <div className="flex justify-between items-center text-[10px] gap-1">
+                                    <span className="text-white/70 flex items-center gap-1 min-w-0">
+                                      <span className={n30 > 0 ? 'text-emerald-400 font-bold' : 'text-white/40'}>
+                                        {n30 > 0 ? '✓' : '○'} 30%:
+                                      </span>
+                                      <span className="truncate">Chofer/es</span>
+                                      <span className="text-[8px] px-1 py-0.2 rounded bg-white/10 text-indigo-200 uppercase font-black shrink-0">
+                                        {totals.tier30Scope === 'per_unit' ? 'Micro' : 'Global'}
+                                      </span>
+                                    </span>
+                                    <span className={`font-bold shrink-0 ${n30 > 0 ? 'text-emerald-400' : 'text-white/40'}`}>
+                                      {totals.tier30Scope === 'per_unit'
+                                        ? `${n30}/${totalU} micro(s)`
+                                        : (totals.ocupationPct >= 30 ? `${activeRule.max_liberated_micro}M / ${activeRule.max_liberated_trafic}T` : 'Bloqueado')}
+                                    </span>
+                                  </div>
+                                )}
 
-                            {/* 50% Venta */}
-                            {totals.tier50Enabled && (
-                              <div className="flex justify-between items-center text-[10px]">
-                                <span className="text-white/70 flex items-center gap-1">
-                                  {totals.ocupationPct >= 50 ? (
-                                    <span className="text-blue-400 font-bold">✓ 50% Venta:</span>
-                                  ) : (
-                                    <span className="text-white/40">○ 50% Venta:</span>
-                                  )}
-                                  <span>Aguas Bonificadas</span>
-                                </span>
-                                <span className={`font-bold ${totals.ocupationPct >= 50 ? 'text-blue-400' : 'text-white/40'}`}>
-                                  {totals.ocupationPct >= 50 ? '100% Gratis' : 'Solo Vendidas'}
-                                </span>
-                              </div>
-                            )}
+                                {/* 50% Venta */}
+                                {totals.tier50Enabled && (
+                                  <div className="flex justify-between items-center text-[10px] gap-1">
+                                    <span className="text-white/70 flex items-center gap-1 min-w-0">
+                                      <span className={n50 > 0 ? 'text-sky-400 font-bold' : 'text-white/40'}>
+                                        {n50 > 0 ? '✓' : '○'} 50%:
+                                      </span>
+                                      <span className="truncate">Aguas Lib.</span>
+                                      <span className="text-[8px] px-1 py-0.2 rounded bg-white/10 text-indigo-200 uppercase font-black shrink-0">
+                                        {totals.tier50Scope === 'per_unit' ? 'Micro' : 'Global'}
+                                      </span>
+                                    </span>
+                                    <span className={`font-bold shrink-0 ${n50 > 0 ? 'text-sky-400' : 'text-white/40'}`}>
+                                      {totals.tier50Scope === 'per_unit'
+                                        ? `${n50}/${totalU} micro(s)`
+                                        : (totals.ocupationPct >= 50 ? '100% Gratis' : 'Solo Vendidas')}
+                                    </span>
+                                  </div>
+                                )}
 
-                            {/* 70% Venta */}
-                            {totals.tier70Enabled && (
-                              <div className="flex justify-between items-center text-[10px]">
-                                <span className="text-white/70 flex items-center gap-1">
-                                  {totals.ocupationPct >= 70 ? (
-                                    <span className="text-amber-400 font-bold">✓ 70% Venta:</span>
-                                  ) : (
-                                    <span className="text-white/40">○ 70% Venta:</span>
-                                  )}
-                                  <span>Bono Extra Alto Rend.</span>
-                                </span>
-                                <span className={`font-bold ${totals.ocupationPct >= 70 ? 'text-amber-300' : 'text-white/40'}`}>
-                                  {totals.ocupationPct >= 70 ? `+$${(totals.tier70Bonus || 10000).toLocaleString('es-AR')}` : 'Sin Bono'}
-                                </span>
-                              </div>
-                            )}
-                          </>
+                                {/* 70% Venta */}
+                                {totals.tier70Enabled && (
+                                  <div className="flex justify-between items-center text-[10px] gap-1">
+                                    <span className="text-white/70 flex items-center gap-1 min-w-0">
+                                      <span className={totals.bonus70Count > 0 ? 'text-amber-400 font-bold' : 'text-white/40'}>
+                                        {totals.bonus70Count > 0 ? '★' : '○'} 70%:
+                                      </span>
+                                      <span className="truncate">Bono Extra</span>
+                                      <span className="text-[8px] px-1 py-0.2 rounded bg-white/10 text-amber-200 uppercase font-black shrink-0">
+                                        {totals.tier70Scope === 'per_unit' ? 'Micro' : 'Global'}
+                                      </span>
+                                    </span>
+                                    <span className={`font-bold shrink-0 ${totals.bonus70Count > 0 ? 'text-amber-300' : 'text-white/40'}`}>
+                                      {totals.bonus70Count > 0
+                                        ? `${totals.tier70Scope === 'per_unit' ? `${totals.bonus70Count}x · ` : ''}+$${totals.bonus70TotalAmount.toLocaleString('es-AR')}`
+                                        : 'Sin Bono'}
+                                    </span>
+                                  </div>
+                                )}
+                              </>
+                            )
+                          })()
                         )}
                       </div>
+
+                      {totals.unitsWithExceptionsCount > 0 && (
+                        <div className="bg-amber-500/20 border border-amber-400/30 text-amber-200 rounded-xl px-3 py-2 text-[10px] font-bold flex items-center gap-1.5">
+                          <Sparkles size={12} className="shrink-0" />
+                          <span>{totals.unitsWithExceptionsCount} micro(s) con cortesía / excepción autorizada</span>
+                        </div>
+                      )}
 
                       {/* Sin TACC Detalle */}
                       <div className="flex justify-between text-amber-300">
@@ -1915,7 +2181,8 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
                             ${totals.commissionAmount.toLocaleString('es-AR')}
                           </span>
                           <span className="text-[9px] text-white/50 block font-normal">
-                            (${totals.commissionPerUnit.toLocaleString('es-AR')} / vianda vendida)
+                            ${totals.commissionPerUnit.toLocaleString('es-AR')}/v
+                            {totals.bonus70Count > 0 && ` + ${totals.bonus70Count} bono(s) 70%`}
                           </span>
                         </div>
                       </div>
@@ -2067,7 +2334,7 @@ export default function EventSalesForm({ initialEventId, initialCompany, commerc
         isOpen={fleetModal} 
         onClose={() => setFleetModal(false)} 
         onSuccess={() => {
-          supabase.from("vehicles").select("id, internal_name, plate, client_id").order("internal_name").then(({ data }) => setVehicles(data || []))
+          supabase.from("vehicles").select("id, internal_name, plate, client_id, vehicle_type, capacity").order("internal_name").then(({ data }) => setVehicles(data || []))
         }} 
         clients={clients.map((c: any) => ({ id: c.id, name: c.name }))} 
       />

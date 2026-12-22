@@ -23,6 +23,8 @@ import {
 } from '@/app/actions/online-sales'
 import StoreConfigModal from './StoreConfigModal'
 import StoreEditModal from './StoreEditModal'
+import CatalogManager from './CatalogManager'
+import { StoreCatalogProduct } from '@/types/online-sales'
 import { Settings } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
@@ -32,6 +34,7 @@ interface Props {
   initialOrders: any[]
   initialEvents: any[]
   rules?: any[]
+  initialCatalogProducts?: StoreCatalogProduct[]
 }
 
 const formatCurrency = (amount: number) => {
@@ -45,10 +48,11 @@ export const getStoreCompany = (storeTitle?: string) => {
   return parts.length > 1 ? parts[1] : storeTitle.split('-').pop()?.trim() || storeTitle
 }
 
-export default function OnlineSalesDashboard({ initialStores, initialOrders, initialEvents, rules = [] }: Props) {
+export default function OnlineSalesDashboard({ initialStores, initialOrders, initialEvents, rules = [], initialCatalogProducts = [] }: Props) {
   const [userRole, setUserRole] = useState<string>('admin')
   const router = useRouter()
-  const [activeTab, setActiveTab] = useState<'tiendas' | 'pedidos' | 'clientes'>('pedidos')
+  const [activeTab, setActiveTab] = useState<'tiendas' | 'pedidos' | 'clientes' | 'catalogo'>('pedidos')
+  const [catalogProducts, setCatalogProducts] = useState<StoreCatalogProduct[]>(initialCatalogProducts)
 
   React.useEffect(() => {
     async function loadRole() {
@@ -808,6 +812,11 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
       const stacc = Number(order.qty_sintacc) || 0
       const vegan = Number(order.qty_vegano) || 0
       const totalViandas = trad + veg + stacc + vegan
+      const extrasItems = Array.isArray(order.items_breakdown)
+        ? order.items_breakdown.filter((i: any) => !i.legacy_slot && Number(i.qty) > 0)
+        : []
+      const extrasText = extrasItems.map((i: any) => `${i.qty}x ${i.name}`).join(' + ')
+      const extrasAmount = Number(order.extras_amount) || extrasItems.reduce((s: number, i: any) => s + (Number(i.subtotal) || (Number(i.qty) * Number(i.unit_price)) || 0), 0)
 
       const statusMap: Record<string, string> = {
         'paid': 'PAGADO',
@@ -829,6 +838,8 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
         'Sin TACC': stacc,
         'Vegano': vegan,
         'Total Viandas': totalViandas,
+        'Extras / Postres': extrasText,
+        'Monto Extras ($)': extrasAmount,
         'Monto Total ($)': Number(order.total_amount) || 0,
         'Estado': statusMap[order.status] || order.status || '',
         'ID Mercado Pago': order.mp_payment_id || '',
@@ -1059,12 +1070,30 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
           )}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-6">
         {displayedStores.map(store => {
           const storeOrders = ordersList.filter(o => o.store_event_id === store.id)
           const paidOrders = storeOrders.filter(o => o.status === 'paid')
           const pendingOrders = storeOrders.filter(o => o.status === 'pending_payment')
           const revenue = paidOrders.reduce((sum, o) => sum + (Number(o.total_amount) || 0), 0)
+          const paidViandas = paidOrders.reduce(
+            (sum, o) =>
+              sum +
+              (Number(o.qty_tradicional) || 0) +
+              (Number(o.qty_vegetariano) || 0) +
+              (Number(o.qty_sintacc) || 0) +
+              (Number(o.qty_vegano) || 0),
+            0
+          )
+          const paidExtrasQty = paidOrders.reduce((sum, o) => {
+            if (!Array.isArray(o.items_breakdown)) return sum
+            return (
+              sum +
+              o.items_breakdown
+                .filter((it: any) => !it.legacy_slot && Number(it.qty) > 0)
+                .reduce((acc: number, it: any) => acc + (Number(it.qty) || 0), 0)
+            )
+          }, 0)
 
           const isLoadingToggle = loadingAction === `toggle-${store.id}`
           const isLoadingDelete = loadingAction === `delete-${store.id}`
@@ -1073,10 +1102,10 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
           const companyName = getStoreCompany(store.title)
 
           return (
-            <div key={store.id} className={`rounded-[2.5rem] p-6 shadow-lg flex flex-col h-full relative overflow-hidden group transition-all ${isStoreAcceptingOrders(store) ? 'bg-white border border-slate-100' : 'bg-slate-50/90 border-2 border-amber-200/80'}`}>
+            <div key={store.id} className={`rounded-3xl sm:rounded-[2.5rem] p-4 sm:p-6 shadow-lg flex flex-col h-full relative overflow-hidden group transition-all ${isStoreAcceptingOrders(store) ? 'bg-white border border-slate-100' : 'bg-slate-50/90 border-2 border-amber-200/80'}`}>
               <div className="flex justify-between items-start gap-3 mb-3">
                 <div className="flex-1 min-w-0">
-                  <h3 className="font-black uppercase italic tracking-tight text-xl text-slate-900 leading-tight break-words">
+                  <h3 className="font-black uppercase italic tracking-tight text-lg sm:text-xl text-slate-900 leading-tight break-words">
                     {store.title}
                   </h3>
                   <div className="flex flex-wrap items-center gap-2 mt-2">
@@ -1121,7 +1150,7 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
                 </button>
               </div>
 
-              <div className="flex-1 space-y-4">
+              <div className="flex-1 space-y-3.5 sm:space-y-4">
                 {/* Redesigned Store Link Bar */}
                 <div className="flex items-center gap-1.5 bg-slate-50 p-1.5 pl-3 rounded-2xl border border-slate-200/90 shadow-2xs">
                   <div className="flex items-center gap-1.5 min-w-0 flex-1 mr-1">
@@ -1153,19 +1182,40 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
                   </div>
                 </div>
 
-                {/* Orders metrics */}
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="bg-slate-50 rounded-2xl p-3 border border-slate-100">
-                    <div className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-0.5 flex items-center gap-1">
-                      <CheckCircle className="w-3 h-3 text-emerald-500" /> Pagados
+                {/* Orders & Viandas metrics (Viandas + Compras Pagadas prominent; Pendientes subtle) */}
+                <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+                  <div className="bg-emerald-50/70 rounded-2xl p-3 border border-emerald-100">
+                    <div className="text-[10px] font-black uppercase tracking-wider text-emerald-700 mb-0.5 flex items-center gap-1">
+                      <Package className="w-3 h-3 text-emerald-600 shrink-0" /> Viandas
                     </div>
-                    <div className="text-xl font-black text-slate-800">{paidOrders.length}</div>
+                    <div className="text-2xl font-black text-emerald-950 leading-none tabular-nums">
+                      {paidViandas}
+                    </div>
+                    <div className="text-[10px] font-bold text-emerald-700/80 mt-1 truncate">
+                      {paidExtrasQty > 0 ? `+ ${paidExtrasQty} extra(s)` : 'unidades pagas'}
+                    </div>
                   </div>
                   <div className="bg-slate-50 rounded-2xl p-3 border border-slate-100">
-                    <div className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-0.5 flex items-center gap-1">
-                      <Clock className="w-3 h-3 text-amber-500" /> Pendientes
+                    <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 mb-0.5 flex items-center gap-1">
+                      <CheckCircle className="w-3 h-3 text-indigo-500 shrink-0" /> Pedidos
                     </div>
-                    <div className="text-xl font-black text-slate-800">{pendingOrders.length}</div>
+                    <div className="flex items-baseline justify-between gap-1">
+                      <span className="text-2xl font-black text-slate-900 leading-none tabular-nums">
+                        {paidOrders.length}
+                      </span>
+                      {pendingOrders.length > 0 ? (
+                        <span className="text-[10px] font-black text-amber-700 bg-amber-100 border border-amber-200 px-1.5 py-0.5 rounded-md whitespace-nowrap">
+                          {pendingOrders.length} pend.
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-semibold text-slate-400 whitespace-nowrap">
+                          0 pend.
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[10px] font-bold text-slate-400 mt-1 truncate">
+                      compras pagadas
+                    </div>
                   </div>
                 </div>
 
@@ -1181,8 +1231,8 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
                   className="w-full py-2.5 px-3 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer shadow-xs"
                   title="Filtrar la tabla de pedidos para ver solo las ventas pagadas de este evento"
                 >
-                  <ShoppingCart size={14} className="text-indigo-600" />
-                  <span>Ver Pedidos ({paidOrders.length} Pagados)</span>
+                  <ShoppingCart size={14} className="text-indigo-600 shrink-0" />
+                  <span>Ver Pedidos ({paidViandas} Viandas · {paidOrders.length} Compras)</span>
                 </button>
 
                 {/* Coordinator Control Panel Link */}
@@ -1532,11 +1582,11 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
           </div>
         </div>
 
-        {/* 3. ORDERS TABLE */}
-        <div className="bg-white rounded-[2.5rem] shadow-lg border border-slate-100 overflow-hidden">
-          <div className="p-6 border-b border-slate-100 flex flex-wrap justify-between items-center gap-3 bg-slate-50/50">
+        {/* 3. ORDERS TABLE (Desktop) + MOBILE CARDS */}
+        <div className="bg-white rounded-3xl sm:rounded-[2.5rem] shadow-lg border border-slate-100 overflow-hidden">
+          <div className="p-4 sm:p-6 border-b border-slate-100 flex flex-col sm:flex-row sm:flex-wrap justify-between items-start sm:items-center gap-3 bg-slate-50/50">
             <div>
-              <h2 className="text-xl font-bold uppercase italic text-slate-800">
+              <h2 className="text-lg sm:text-xl font-bold uppercase italic text-slate-800">
                 Pedidos Detallados ({filteredOrders.length})
               </h2>
               <div className="text-xs font-bold text-slate-500 mt-0.5">
@@ -1544,7 +1594,7 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               {filteredOrders.length > 0 && (
                 <button
                   type="button"
@@ -1552,27 +1602,150 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
                     setBulkMoving(true)
                     setTargetBusInput(selectedCoordinatorFilter !== 'ALL' && selectedCoordinatorFilter !== '__UNASSIGNED__' ? selectedCoordinatorFilter : '')
                   }}
-                  className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-2xl text-xs font-black uppercase tracking-wider flex items-center gap-2 transition shadow-md hover:shadow-indigo-600/20 active:scale-95 cursor-pointer"
+                  className="flex-1 sm:flex-none justify-center px-3.5 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl sm:rounded-2xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition shadow-md active:scale-95 cursor-pointer"
                   title="Reasignar todos los pedidos mostrados a otro micro o coordinador en lote"
                 >
-                  <ArrowRightLeft size={16} />
-                  <span>Mover en Lote ({filteredOrders.length})</span>
+                  <ArrowRightLeft size={15} />
+                  <span>Mover ({filteredOrders.length})</span>
                 </button>
               )}
 
               <button
                 type="button"
                 onClick={handleExportOrdersXLS}
-                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-2xl text-xs font-black uppercase tracking-wider flex items-center gap-2 transition shadow-md hover:shadow-emerald-600/20 active:scale-95 cursor-pointer"
+                className="flex-1 sm:flex-none justify-center px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl sm:rounded-2xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition shadow-md active:scale-95 cursor-pointer"
                 title="Descargar pedidos filtrados en formato Excel XLS"
               >
-                <FileSpreadsheet size={16} />
-                <span>Descargar XLS</span>
+                <FileSpreadsheet size={15} />
+                <span>Excel</span>
               </button>
             </div>
           </div>
 
-          <div className="overflow-x-auto">
+          {/* Mobile Cards View */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {filteredOrders.length === 0 ? (
+              <div className="px-4 py-12 text-center text-slate-500 text-sm">
+                No se encontraron pedidos con los filtros seleccionados.
+              </div>
+            ) : (
+              filteredOrders.map(order => {
+                const combos: string[] = []
+                if (order.qty_tradicional > 0) combos.push(`${order.qty_tradicional} TRAD`)
+                if (order.qty_vegetariano > 0) combos.push(`${order.qty_vegetariano} VEG`)
+                if (order.qty_sintacc > 0) combos.push(`${order.qty_sintacc} STACC`)
+                if (order.qty_vegano > 0) combos.push(`${order.qty_vegano} VEGAN`)
+                const extraBadges: string[] = Array.isArray(order.items_breakdown)
+                  ? order.items_breakdown
+                      .filter((i: any) => !i.legacy_slot && Number(i.qty) > 0)
+                      .map((i: any) => `${i.qty}x ${i.name}`)
+                  : []
+
+                return (
+                  <div key={`m-${order.id}`} className="p-4 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-black text-slate-900 text-sm truncate">
+                          {order.online_customers?.full_name || order.full_name || 'Desconocido'}
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate">
+                          {order.online_customers?.phone || order.phone || order.online_customers?.email || ''}
+                        </div>
+                      </div>
+                      <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full shrink-0 ${
+                        order.status === 'paid' ? 'bg-emerald-100 text-emerald-700' :
+                        order.status === 'pending_payment' ? 'bg-amber-100 text-amber-700' :
+                        'bg-rose-100 text-rose-700'
+                      }`}>
+                        {order.status === 'paid' ? 'Pagado' : order.status === 'pending_payment' ? 'Pendiente' : order.status}
+                      </span>
+                    </div>
+
+                    <div className="text-xs font-semibold text-slate-700 leading-snug">
+                      {order.online_store_events?.title}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-bold text-slate-500">
+                          {order.travel_date ? new Date(order.travel_date + 'T12:00:00').toLocaleDateString('es-AR') : '-'}
+                        </span>
+                        <span className="text-[11px] text-indigo-700 font-bold bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-md">
+                          {order.bus_identifier || 'Sin Micro'}
+                        </span>
+                      </div>
+                      {userRole !== 'cocina' && (
+                        <span className="font-black text-emerald-600 text-sm">
+                          {formatCurrency(order.total_amount)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap gap-1">
+                      {combos.map((c, i) => (
+                        <span key={`mv-${i}`} className="text-[10px] font-bold bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md">
+                          {c}
+                        </span>
+                      ))}
+                      {extraBadges.map((ex, i) => (
+                        <span key={`me-${i}`} className="text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 px-2 py-0.5 rounded-md">
+                          + {ex}
+                        </span>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMovingOrder(order)
+                          setTargetBusInput(order.bus_identifier || '')
+                        }}
+                        className="text-[11px] font-bold text-indigo-600 bg-indigo-50 px-2.5 py-1.5 rounded-lg border border-indigo-200/60 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <ArrowRightLeft size={12} /> Mover
+                      </button>
+                      {order.status === 'paid' && (
+                        <button
+                          type="button"
+                          onClick={() => handleResendEmail(order.id, order.online_customers?.email)}
+                          disabled={resendingEmailId === order.id}
+                          className="text-[11px] font-bold text-sky-600 bg-sky-50 px-2.5 py-1.5 rounded-lg border border-sky-200/60 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          {resendingEmailId === order.id ? <Loader2 size={12} className="animate-spin" /> : <Mail size={12} />}
+                          Mail
+                        </button>
+                      )}
+                      {order.status === 'pending_payment' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleManuallyApproveOrder(order.id, order.online_customers?.email)}
+                            disabled={approvingId === order.id}
+                            className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1.5 rounded-lg border border-emerald-300 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {approvingId === order.id ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle size={12} />}
+                            Aprobar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCancelSingleOrder(order.id, order.online_customers?.email)}
+                            disabled={cancellingId === order.id}
+                            className="text-[11px] font-bold text-rose-600 bg-rose-50 px-2.5 py-1.5 rounded-lg border border-rose-200/60 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {cancellingId === order.id ? <Loader2 size={12} className="animate-spin" /> : <Ban size={12} />}
+                            Cancelar
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-100 text-xs uppercase tracking-widest text-slate-500 font-bold">
@@ -1593,6 +1766,11 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
                   if (order.qty_vegetariano > 0) combos.push(`${order.qty_vegetariano} VEG`)
                   if (order.qty_sintacc > 0) combos.push(`${order.qty_sintacc} STACC`)
                   if (order.qty_vegano > 0) combos.push(`${order.qty_vegano} VEGAN`)
+                  const extraBadges: string[] = Array.isArray(order.items_breakdown)
+                    ? order.items_breakdown
+                        .filter((i: any) => !i.legacy_slot && Number(i.qty) > 0)
+                        .map((i: any) => `${i.qty}x ${i.name}`)
+                    : []
 
                   return (
                     <tr key={order.id} className="hover:bg-slate-50/80 transition-colors">
@@ -1637,10 +1815,15 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
                         </div>
                       </td>
                       <td className="px-6 py-4 text-center">
-                        <div className="inline-flex flex-wrap gap-1 justify-center max-w-[120px]">
+                        <div className="inline-flex flex-wrap gap-1 justify-center max-w-[160px]">
                           {combos.map((c, i) => (
-                            <span key={i} className="text-[10px] font-bold bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
+                            <span key={`v-${i}`} className="text-[10px] font-bold bg-slate-100 text-slate-700 px-1.5 py-0.5 rounded">
                               {c}
+                            </span>
+                          ))}
+                          {extraBadges.map((ex, i) => (
+                            <span key={`e-${i}`} className="text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200 px-1.5 py-0.5 rounded">
+                              + {ex}
                             </span>
                           ))}
                         </div>
@@ -1832,64 +2015,82 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
   }
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto p-6">
+    <div className="space-y-5 max-w-7xl mx-auto px-0 sm:px-2 md:px-4 py-1 sm:py-2">
       {/* Header and Tabs */}
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+      <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
         <div>
-          <h1 className="text-3xl font-black italic uppercase tracking-tighter text-slate-900">
+          <h1 className="text-2xl sm:text-3xl font-black italic uppercase tracking-tighter text-slate-900">
             Ventas Online (Pasajeros)
           </h1>
-          <p className="text-sm text-slate-500 font-medium mt-1">
-            Gestiona las tiendas de cada evento, monitorea los pedidos en tiempo real y coteja producción de combos.
+          <p className="text-xs sm:text-sm text-slate-500 font-medium mt-1">
+            Gestiona las tiendas de cada evento, catálogo, pedidos en tiempo real y producción.
           </p>
         </div>
 
-        {/* Tab Navigation */}
-        <div className="bg-slate-100 p-1.5 rounded-full flex gap-1 shadow-inner">
+        {/* Tab Navigation — 2x2 Grid on Mobile, Pill Row on sm+ */}
+        <div className="bg-slate-100 p-1.5 rounded-2xl sm:rounded-full grid grid-cols-2 sm:inline-flex gap-1.5 sm:gap-1 shadow-inner w-full sm:w-auto">
           <button
             onClick={() => { setActiveTab('tiendas'); setSearchTerm('') }}
-            className={`flex items-center gap-2 px-5 py-2 rounded-full text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+            className={`flex items-center justify-center gap-1.5 px-3 sm:px-5 py-2.5 sm:py-2 rounded-xl sm:rounded-full text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
               activeTab === 'tiendas' 
                 ? 'bg-white text-indigo-600 shadow-sm' 
                 : 'text-slate-500 hover:text-slate-900'
             }`}
           >
-            <Store className="w-4 h-4" /> Tiendas ({sortedStores.length})
+            <Store className="w-4 h-4 shrink-0" /> <span>Tiendas ({sortedStores.length})</span>
           </button>
           <button
             onClick={() => { setActiveTab('pedidos'); setSearchTerm('') }}
-            className={`flex items-center gap-2 px-5 py-2 rounded-full text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+            className={`flex items-center justify-center gap-1.5 px-3 sm:px-5 py-2.5 sm:py-2 rounded-xl sm:rounded-full text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
               activeTab === 'pedidos' 
                 ? 'bg-white text-indigo-600 shadow-sm' 
                 : 'text-slate-500 hover:text-slate-900'
             }`}
           >
-            <ShoppingCart className="w-4 h-4" /> Pedidos ({paidOrdersTotalCount})
+            <ShoppingCart className="w-4 h-4 shrink-0" /> <span>Pedidos ({paidOrdersTotalCount})</span>
           </button>
           <button
             onClick={() => { setActiveTab('clientes'); setSearchTerm('') }}
-            className={`flex items-center gap-2 px-5 py-2 rounded-full text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+            className={`flex items-center justify-center gap-1.5 px-3 sm:px-5 py-2.5 sm:py-2 rounded-xl sm:rounded-full text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
               activeTab === 'clientes' 
                 ? 'bg-white text-indigo-600 shadow-sm' 
                 : 'text-slate-500 hover:text-slate-900'
             }`}
           >
-            <Users className="w-4 h-4" /> Clientes ({customers.length})
+            <Users className="w-4 h-4 shrink-0" /> <span>Clientes ({customers.length})</span>
+          </button>
+          <button
+            onClick={() => { setActiveTab('catalogo'); setSearchTerm('') }}
+            className={`flex items-center justify-center gap-1.5 px-3 sm:px-5 py-2.5 sm:py-2 rounded-xl sm:rounded-full text-xs font-bold uppercase tracking-wider transition-all cursor-pointer ${
+              activeTab === 'catalogo' 
+                ? 'bg-white text-indigo-600 shadow-sm' 
+                : 'text-slate-500 hover:text-slate-900'
+            }`}
+          >
+            <Package className="w-4 h-4 shrink-0" /> <span>Catálogo ({catalogProducts.length})</span>
           </button>
         </div>
       </div>
 
       {/* Tab Content */}
-      <div className="mt-8">
+      <div className="mt-4 sm:mt-6">
         {activeTab === 'tiendas' && renderTiendas()}
         {activeTab === 'pedidos' && renderPedidos()}
         {activeTab === 'clientes' && renderClientes()}
+        {activeTab === 'catalogo' && (
+          <CatalogManager
+            initialProducts={catalogProducts}
+            onCatalogChange={(next) => setCatalogProducts(next)}
+          />
+        )}
       </div>
 
       {/* Store Config Modal */}
       {isModalOpen && (
         <StoreConfigModal
           events={initialEvents}
+          rules={rules}
+          catalogProducts={catalogProducts}
           onClose={() => setIsModalOpen(false)}
           onCreated={() => {
             setIsModalOpen(false)
@@ -1902,6 +2103,7 @@ export default function OnlineSalesDashboard({ initialStores, initialOrders, ini
       {editingStore && (
         <StoreEditModal
           store={editingStore}
+          catalogProducts={catalogProducts}
           onClose={() => setEditingStore(null)}
           onUpdated={(updatedStore) => {
             if (updatedStore) {

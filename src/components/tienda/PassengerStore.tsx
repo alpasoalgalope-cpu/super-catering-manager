@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useMemo, useEffect } from 'react'
-import { OnlineStoreEvent } from '@/types/online-sales'
+import { OnlineStoreEvent, ResolvedStoreProduct } from '@/types/online-sales'
 import { supabase } from '@/lib/supabase'
 import { 
   Plus, 
@@ -26,13 +26,18 @@ interface PassengerStoreProps {
   store: OnlineStoreEvent
   busAssignments?: any[]
   coordinators?: any[]
+  products?: ResolvedStoreProduct[]
 }
 
-const COMBO_ICONS = {
+const COMBO_ICONS: Record<string, { emoji: string; bg: string }> = {
   tradicional: { emoji: "🥪", bg: "bg-amber-50 text-amber-700 border-amber-200" },
   vegetariano: { emoji: "🥗", bg: "bg-emerald-50 text-emerald-700 border-emerald-200" },
   sintacc: { emoji: "🌾", bg: "bg-sky-50 text-sky-700 border-sky-200" },
   vegano: { emoji: "🌱", bg: "bg-teal-50 text-teal-700 border-teal-200" },
+  Postres: { emoji: "🍰", bg: "bg-rose-50 text-rose-700 border-rose-200" },
+  'Snacks / Chipá': { emoji: "🧀", bg: "bg-amber-50 text-amber-700 border-amber-200" },
+  Empanadas: { emoji: "🥟", bg: "bg-orange-50 text-orange-700 border-orange-200" },
+  default: { emoji: "🍽️", bg: "bg-indigo-50 text-indigo-700 border-indigo-200" },
 }
 
 function cleanNormalizedString(str: string) {
@@ -52,13 +57,8 @@ function getStoreCompany(title: string = '', slug: string = ''): string {
   return slug
 }
 
-export default function PassengerStore({ store, busAssignments = [] }: PassengerStoreProps) {
-  const [combos, setCombos] = useState({
-    tradicional: 0,
-    vegetariano: 0,
-    sintacc: 0,
-    vegano: 0,
-  })
+export default function PassengerStore({ store, busAssignments = [], products = [] }: PassengerStoreProps) {
+  const [quantities, setQuantities] = useState<Record<string, number>>({})
 
   const [liveAssignments, setLiveAssignments] = useState<any[] | null>(busAssignments || null)
 
@@ -381,6 +381,138 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
     return store.combo_vegan_desc
   }, [store.combo_vegan_desc])
 
+  // Normalize active products list (catalog-driven with automatic legacy fallback)
+  const effectiveProducts = useMemo<ResolvedStoreProduct[]>(() => {
+    const baseList: ResolvedStoreProduct[] =
+      products && products.length > 0
+        ? products
+        : [
+            ...(store.combo_trad_enabled !== false
+              ? [{
+                  product_id: 'legacy-tradicional',
+                  slug: 'legacy-tradicional',
+                  name: productTradName,
+                  description: productTradDesc || null,
+                  category: 'Viandas',
+                  price: Number(store.combo_trad_price) || 0,
+                  image_url: null,
+                  badge: null,
+                  sort_order: 10,
+                  counts_for_commission: true,
+                  legacy_slot: 'tradicional' as const,
+                }]
+              : []),
+            ...(store.combo_veg_enabled !== false
+              ? [{
+                  product_id: 'legacy-vegetariano',
+                  slug: 'legacy-vegetariano',
+                  name: productVegName,
+                  description: productVegDesc || null,
+                  category: 'Viandas',
+                  price: Number(store.combo_veg_price) || 0,
+                  image_url: null,
+                  badge: null,
+                  sort_order: 20,
+                  counts_for_commission: true,
+                  legacy_slot: 'vegetariano' as const,
+                }]
+              : []),
+            ...(store.combo_sintacc_enabled !== false
+              ? [{
+                  product_id: 'legacy-sintacc',
+                  slug: 'legacy-sintacc',
+                  name: productSintaccName,
+                  description: productSintaccDesc || null,
+                  category: 'Viandas',
+                  price: Number(store.combo_sintacc_price) || 0,
+                  image_url: (isRVTraslados || isCircus) ? '/images/sintacc_packaged.jpg' : null,
+                  badge: 'Apto Celíacos',
+                  sort_order: 30,
+                  counts_for_commission: true,
+                  legacy_slot: 'sintacc' as const,
+                }]
+              : []),
+            ...(store.combo_vegan_enabled !== false
+              ? [{
+                  product_id: 'legacy-vegano',
+                  slug: 'legacy-vegano',
+                  name: productVeganName,
+                  description: productVeganDesc || null,
+                  category: 'Viandas',
+                  price: Number(store.combo_vegan_price) || 0,
+                  image_url: null,
+                  badge: null,
+                  sort_order: 40,
+                  counts_for_commission: true,
+                  legacy_slot: 'vegano' as const,
+                }]
+              : []),
+          ]
+
+    // Apply RV / Circus tailored copy for legacy vianda slots while preserving uploaded photos & badges
+    return baseList.map((item) => {
+      if (item.legacy_slot === 'tradicional') {
+        return {
+          ...item,
+          name: formatProductTitle(item.name || store.combo_trad_name, isCircus ? 'Sándwich Tradicional' : 'Combo Tradicional'),
+          description: isRVTraslados
+            ? 'Ciabatta artesanal con jamón cocido, queso, mix de verdes frescos y tomate + Agua mineral 500ml.'
+            : (item.description || store.combo_trad_desc || null),
+        }
+      }
+      if (item.legacy_slot === 'vegetariano') {
+        return {
+          ...item,
+          name: formatProductTitle(item.name || store.combo_veg_name, isCircus ? 'Sándwich Vegetariano' : 'Combo Vegetariano'),
+          description: isRVTraslados
+            ? 'Ciabatta artesanal con huevo, queso, mix de verdes y tomate fresco + Agua mineral 500ml.'
+            : (item.description || store.combo_veg_desc || null),
+        }
+      }
+      if (item.legacy_slot === 'sintacc') {
+        return {
+          ...item,
+          name: isRVTraslados
+            ? 'Combo Sin TACC (Apto Celíacos) + Agua sin Gas'
+            : isCircus
+              ? 'Sándwich Sin TACC (Apto Celíacos)'
+              : formatProductTitle(item.name || store.combo_sintacc_name, 'Combo Sin TACC'),
+          description: isRVTraslados
+            ? 'Sándwich individual de jamón y queso en pan tipo brioche suave libre de gluten + Agua mineral 500ml. Envasado y sellado en origen por cuadra certificada (garantía 100% libre de contaminación cruzada).'
+            : isCircus
+              ? 'Sándwich individual de jamón y queso en pan tipo brioche suave libre de gluten. Envasado y sellado en origen por cuadra certificada (garantía 100% libre de contaminación cruzada). No incluye bebida.'
+              : (item.description || store.combo_sintacc_desc || null),
+          image_url: item.image_url || ((isRVTraslados || isCircus) ? '/images/sintacc_packaged.jpg' : null),
+          badge: item.badge || 'Apto Celíacos',
+        }
+      }
+      if (item.legacy_slot === 'vegano') {
+        return {
+          ...item,
+          name: formatProductTitle(item.name || store.combo_vegan_name, isCircus ? 'Sándwich Vegano' : 'Combo Vegano'),
+          description: item.description || store.combo_vegan_desc || null,
+        }
+      }
+      return item
+    })
+  }, [products, store, isRVTraslados, isCircus, isWaterIncluded, productTradName, productTradDesc, productVegName, productVegDesc, productSintaccName, productSintaccDesc, productVeganName, productVeganDesc])
+
+  const viandaProducts = useMemo(
+    () => effectiveProducts.filter((p) => p.category === 'Viandas' || Boolean(p.legacy_slot)),
+    [effectiveProducts]
+  )
+
+  const extraCategories = useMemo(() => {
+    const extras = effectiveProducts.filter((p) => p.category !== 'Viandas' && !p.legacy_slot)
+    const grouped: Record<string, ResolvedStoreProduct[]> = {}
+    extras.forEach((p) => {
+      const cat = p.category || 'Extras'
+      if (!grouped[cat]) grouped[cat] = []
+      grouped[cat].push(p)
+    })
+    return Object.entries(grouped)
+  }, [effectiveProducts])
+
   const formatPrice = (amount: number) => {
     return new Intl.NumberFormat('es-AR', {
       style: 'currency',
@@ -389,27 +521,205 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
     }).format(amount)
   }
 
-  const updateQuantity = (type: keyof typeof combos, delta: number) => {
-    setCombos(prev => ({
+  const updateQuantity = (productId: string, delta: number) => {
+    setQuantities(prev => ({
       ...prev,
-      [type]: Math.max(0, prev[type] + delta)
+      [productId]: Math.max(0, (prev[productId] || 0) + delta)
     }))
   }
 
-  const calculateTotal = () => {
+  const selectedItems = useMemo(() => {
+    return effectiveProducts
+      .map(p => ({ ...p, qty: quantities[p.product_id] || 0 }))
+      .filter(p => p.qty > 0)
+  }, [effectiveProducts, quantities])
+
+  const total = useMemo(
+    () => selectedItems.reduce((sum, item) => sum + item.qty * (Number(item.price) || 0), 0),
+    [selectedItems]
+  )
+
+  const totalItems = useMemo(
+    () => selectedItems.reduce((sum, item) => sum + item.qty, 0),
+    [selectedItems]
+  )
+
+  const primaryVianda = useMemo(
+    () => viandaProducts.find((p) => p.legacy_slot === 'tradicional') || viandaProducts[0] || null,
+    [viandaProducts]
+  )
+
+  const vegVianda = useMemo(
+    () => viandaProducts.find((p) => p.legacy_slot === 'vegetariano') || null,
+    [viandaProducts]
+  )
+
+  const selectedViandas = useMemo(
+    () => selectedItems.filter((p) => p.category === 'Viandas' || Boolean(p.legacy_slot)),
+    [selectedItems]
+  )
+
+  const totalViandasSelected = useMemo(
+    () => selectedViandas.reduce((sum, item) => sum + item.qty, 0),
+    [selectedViandas]
+  )
+
+  // Target vianda for Pack x2 / Pack x4: if user already picked a single flavor (e.g. Veg), scale that one; else primary (Tradicional)
+  const packTargetVianda = useMemo(() => {
+    if (selectedViandas.length === 1) return selectedViandas[0]
+    return primaryVianda
+  }, [selectedViandas, primaryVianda])
+
+  const applyQuickPack = (packSize: 2 | 4) => {
+    if (!packTargetVianda) return
+    setQuantities((prev) => {
+      const next: Record<string, number> = {}
+      // Keep any extras already in cart
+      effectiveProducts.forEach((p) => {
+        const isVianda = p.category === 'Viandas' || Boolean(p.legacy_slot)
+        if (!isVianda && (prev[p.product_id] || 0) > 0) {
+          next[p.product_id] = prev[p.product_id]
+        }
+      })
+      next[packTargetVianda.product_id] = packSize
+      return next
+    })
+  }
+
+  const applyMixPack2 = () => {
+    if (!primaryVianda || !vegVianda) return
+    setQuantities((prev) => {
+      const next: Record<string, number> = {}
+      effectiveProducts.forEach((p) => {
+        const isVianda = p.category === 'Viandas' || Boolean(p.legacy_slot)
+        if (!isVianda && (prev[p.product_id] || 0) > 0) {
+          next[p.product_id] = prev[p.product_id]
+        }
+      })
+      next[primaryVianda.product_id] = 1
+      next[vegVianda.product_id] = 1
+      return next
+    })
+  }
+
+  const isPack2Active =
+    Boolean(packTargetVianda) &&
+    totalViandasSelected === 2 &&
+    selectedViandas.length === 1 &&
+    selectedViandas[0].product_id === packTargetVianda?.product_id
+
+  const isPackMix2Active =
+    Boolean(primaryVianda && vegVianda) &&
+    totalViandasSelected === 2 &&
+    selectedViandas.length === 2 &&
+    (quantities[primaryVianda!.product_id] || 0) === 1 &&
+    (quantities[vegVianda!.product_id] || 0) === 1
+
+  const isPack4Active =
+    Boolean(packTargetVianda) &&
+    totalViandasSelected === 4 &&
+    selectedViandas.length === 1 &&
+    selectedViandas[0].product_id === packTargetVianda?.product_id
+
+  const renderQuickPackStrip = (compact = false) => {
+    if (!packTargetVianda) return null
+    const unitPrice = Number(packTargetVianda.price) || 0
+    const mixPrice = primaryVianda && vegVianda ? (Number(primaryVianda.price) || 0) + (Number(vegVianda.price) || 0) : 0
+    const targetShortName =
+      packTargetVianda.legacy_slot === 'vegetariano'
+        ? 'Veg'
+        : packTargetVianda.legacy_slot === 'sintacc'
+          ? 'Sin TACC'
+          : packTargetVianda.legacy_slot === 'vegano'
+            ? 'Vegano'
+            : 'Tradicional'
+
     return (
-      combos.tradicional * (store.combo_trad_price || 0) +
-      combos.vegetariano * (store.combo_veg_price || 0) +
-      combos.sintacc * (store.combo_sintacc_price || 0) +
-      combos.vegano * (store.combo_vegan_price || 0)
+      <div className={`rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/90 via-white to-sky-50/80 ${compact ? 'p-3 space-y-2' : 'p-3.5 sm:p-4 space-y-2.5'} shadow-2xs`}>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-sm shrink-0">⚡</span>
+            <span className="text-[11px] font-black uppercase tracking-wider text-indigo-900 truncate">
+              {totalViandasSelected === 1 ? '¿Viajás acompañado? Sumá en 1 toque' : 'Packs Rápidos para Compartir'}
+            </span>
+          </div>
+          <span className="text-[10px] font-bold text-indigo-600 bg-indigo-100/80 px-2 py-0.5 rounded-full shrink-0">
+            Más elegido
+          </span>
+        </div>
+
+        <div className={`grid ${vegVianda && !compact ? 'grid-cols-3' : 'grid-cols-2'} gap-2`}>
+          <button
+            type="button"
+            onClick={() => applyQuickPack(2)}
+            className={`px-2.5 py-2 rounded-xl border text-left transition-all cursor-pointer active:scale-95 ${
+              isPack2Active
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-md shadow-indigo-600/20'
+                : 'bg-white hover:bg-indigo-50/70 text-slate-800 border-indigo-200/80'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-xs font-black uppercase tracking-tight">Pack x2</span>
+              {isPack2Active && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+            </div>
+            <div className={`text-[10px] font-semibold truncate ${isPack2Active ? 'text-indigo-100' : 'text-slate-500'}`}>
+              2x {targetShortName}
+            </div>
+            <div className={`text-xs font-black mt-0.5 ${isPack2Active ? 'text-white' : 'text-indigo-700'}`}>
+              {formatPrice(unitPrice * 2)}
+            </div>
+          </button>
+
+          {vegVianda && !compact && (
+            <button
+              type="button"
+              onClick={applyMixPack2}
+              className={`px-2.5 py-2 rounded-xl border text-left transition-all cursor-pointer active:scale-95 ${
+                isPackMix2Active
+                  ? 'bg-emerald-600 text-white border-emerald-600 shadow-md shadow-emerald-600/20'
+                  : 'bg-white hover:bg-emerald-50/70 text-slate-800 border-emerald-200/80'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-xs font-black uppercase tracking-tight">Mix x2</span>
+                {isPackMix2Active && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+              </div>
+              <div className={`text-[10px] font-semibold truncate ${isPackMix2Active ? 'text-emerald-100' : 'text-slate-500'}`}>
+                1 Trad + 1 Veg
+              </div>
+              <div className={`text-xs font-black mt-0.5 ${isPackMix2Active ? 'text-white' : 'text-emerald-700'}`}>
+                {formatPrice(mixPrice)}
+              </div>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => applyQuickPack(4)}
+            className={`px-2.5 py-2 rounded-xl border text-left transition-all cursor-pointer active:scale-95 ${
+              isPack4Active
+                ? 'bg-slate-900 text-white border-slate-900 shadow-md shadow-slate-900/20'
+                : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-xs font-black uppercase tracking-tight">Pack x4</span>
+              {isPack4Active && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+            </div>
+            <div className={`text-[10px] font-semibold truncate ${isPack4Active ? 'text-slate-300' : 'text-slate-500'}`}>
+              4x {targetShortName}
+            </div>
+            <div className={`text-xs font-black mt-0.5 ${isPack4Active ? 'text-amber-300' : 'text-slate-900'}`}>
+              {formatPrice(unitPrice * 4)}
+            </div>
+          </button>
+        </div>
+      </div>
     )
   }
 
-  const total = calculateTotal()
-  const totalItems = Object.values(combos).reduce((a, b) => a + b, 0)
-  
-  // Validation checks
-  const isTotalSelected = total > 0
+  // Validation checks: allows viandas, viandas + extras, OR extras-only purchases!
+  const isTotalSelected = totalItems > 0 && total > 0
   const isFormFilled = formData.fullName.trim() !== '' && formData.email.trim() !== '' && formData.phone.trim() !== '' && formData.travelDate !== '' && formData.busIdentifier !== ''
   const isValid = isTotalSelected && isFormFilled
 
@@ -418,90 +728,36 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
     setIsLoading(true)
 
     try {
-      // 1. Upsert Customer
-      const email = formData.email.toLowerCase().trim()
-      const { data: existingCustomer } = await supabase
-        .from('online_customers')
-        .select('*')
-        .eq('email', email)
-        .maybeSingle()
-
-      let customerId
-
-      if (existingCustomer) {
-        await supabase
-          .from('online_customers')
-          .update({ 
-            full_name: formData.fullName, 
-            phone: formData.phone || null, 
-            updated_at: new Date().toISOString() 
-          })
-          .eq('id', existingCustomer.id)
-        customerId = existingCustomer.id
-      } else {
-        const { data: newCust, error: custError } = await supabase
-          .from('online_customers')
-          .insert([{ 
-            email, 
-            full_name: formData.fullName, 
-            phone: formData.phone || null 
-          }])
-          .select()
-          .single()
-        
-        if (custError) throw custError
-        customerId = newCust.id
-      }
-
-      // 2. Create Order
-      const { data: order, error: orderError } = await supabase
-        .from('online_orders')
-        .insert([{ 
-          store_event_id: store.id, 
-          customer_id: customerId, 
-          travel_date: formData.travelDate, 
-          bus_identifier: formData.busIdentifier || null, 
-          qty_tradicional: combos.tradicional, 
-          qty_vegetariano: combos.vegetariano, 
-          qty_sintacc: combos.sintacc, 
-          qty_vegano: combos.vegano, 
-          price_trad_unit: store.combo_trad_price || 0, 
-          price_veg_unit: store.combo_veg_price || 0, 
-          price_sintacc_unit: store.combo_sintacc_price || 0, 
-          price_vegan_unit: store.combo_vegan_price || 0, 
-          total_amount: total, 
-          status: 'pending_payment' 
-        }])
-        .select()
-        .single()
-
-      if (orderError) throw orderError
-
-      // 3. Call MP API
       const response = await fetch('/api/mercadopago/create-preference', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          orderId: order.id,
+          storeId: store.id,
           storeSlug: store.slug,
           storeTitle: store.title,
-          items: [
-            ...(combos.tradicional > 0 ? [{ title: productTradName, quantity: combos.tradicional, unit_price: store.combo_trad_price }] : []),
-            ...(combos.vegetariano > 0 ? [{ title: productVegName, quantity: combos.vegetariano, unit_price: store.combo_veg_price }] : []),
-            ...(combos.sintacc > 0 ? [{ title: productSintaccName, quantity: combos.sintacc, unit_price: store.combo_sintacc_price }] : []),
-            ...(combos.vegano > 0 ? [{ title: productVeganName, quantity: combos.vegano, unit_price: store.combo_vegan_price }] : []),
-          ],
-          customer: {
-            name: formData.fullName,
-            email: formData.email,
-          }
+          formData: {
+            fullName: formData.fullName.trim(),
+            email: formData.email.toLowerCase().trim(),
+            phone: formData.phone.trim(),
+            travelDate: formData.travelDate,
+            busIdentifier: formData.busIdentifier || null,
+          },
+          cartItems: selectedItems.map(item => ({
+            product_id: item.product_id,
+            name: item.name,
+            category: item.category,
+            qty: item.qty,
+            unit_price: Number(item.price) || 0,
+            legacy_slot: item.legacy_slot,
+            counts_for_commission: item.counts_for_commission,
+          })),
         })
       })
 
       const mpData = await response.json()
       const redirectUrl = mpData.initPoint || mpData.sandboxInitPoint
 
-      if (redirectUrl) {
+      if (response.ok && redirectUrl) {
         window.location.href = redirectUrl
       } else {
         throw new Error(mpData.error || 'No se pudo obtener el link de pago de Mercado Pago')
@@ -514,52 +770,56 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
     }
   }
 
-  const renderProductCard = (
-    type: keyof typeof combos,
-    enabled: boolean | undefined,
-    name: string,
-    desc: string | null | undefined,
-    price: number,
-    detailedDesc?: string,
-    primaryImage?: string,
-    secondaryImage?: string
-  ) => {
-    const isOutOfStock = enabled === false
-    const qty = combos[type]
-    const iconMeta = COMBO_ICONS[type] || COMBO_ICONS.tradicional
-    const infoText = detailedDesc || desc
+  const renderProductCard = (product: ResolvedStoreProduct) => {
+    const qty = quantities[product.product_id] || 0
+    const isSinTacc = product.legacy_slot === 'sintacc'
+    const iconMeta =
+      (product.legacy_slot && COMBO_ICONS[product.legacy_slot]) ||
+      COMBO_ICONS[product.category] ||
+      COMBO_ICONS.default
+
+    const detailedDesc = isSinTacc ? productSintaccDetailedDesc : product.description || undefined
+    const infoText = detailedDesc || product.description || undefined
+    const primaryImage = product.image_url || undefined
+    const secondaryImage = isSinTacc && (isRVTraslados || isCircus) ? '/images/sintacc_plate.jpg' : undefined
 
     const openModal = () => {
-      if (!infoText) return
+      if (!infoText && !primaryImage) return
       setActiveModalImageTab('packaged')
       setShowInfoModal({
-        title: name,
-        desc: infoText,
+        title: product.name,
+        desc: infoText || product.name,
         primaryImage,
         secondaryImage,
-        isSinTacc: type === 'sintacc'
+        isSinTacc,
       })
     }
 
     return (
-      <div 
-        key={type}
-        className={`bg-white rounded-2xl border p-4 transition-all duration-200 flex flex-col justify-between ${qty > 0 ? 'border-emerald-500 ring-2 ring-emerald-500/20 shadow-md' : 'border-slate-200 shadow-sm hover:shadow'}`}
+      <div
+        key={product.product_id}
+        className={`bg-white rounded-2xl border p-3.5 sm:p-4 transition-all duration-200 flex flex-col justify-between ${
+          qty > 0
+            ? 'border-emerald-500 ring-2 ring-emerald-500/20 shadow-md'
+            : 'border-slate-200 shadow-sm hover:shadow'
+        }`}
       >
         <div>
           {primaryImage ? (
-            <div 
+            <div
               onClick={openModal}
-              className="relative w-full h-28 sm:h-32 rounded-xl overflow-hidden mb-2.5 border border-slate-200/90 bg-slate-50/70 group cursor-pointer shadow-2xs flex items-center justify-center"
+              className="relative w-full h-32 sm:h-36 rounded-xl overflow-hidden mb-2.5 border border-slate-200/90 bg-slate-50 group cursor-pointer shadow-2xs flex items-center justify-center"
             >
               <img
                 src={primaryImage}
-                alt={name}
-                className="w-full h-full object-contain p-1.5 group-hover:scale-105 transition-transform duration-300"
+                alt={product.name}
+                className={`w-full h-full ${isSinTacc && primaryImage.startsWith('/images/') ? 'object-contain p-1.5' : 'object-cover'} group-hover:scale-105 transition-transform duration-300`}
               />
-              <span className="absolute bottom-1.5 left-1.5 text-[9px] font-black uppercase tracking-wider bg-white/95 text-slate-800 px-2 py-0.5 rounded-md border border-slate-200/80 shadow-2xs flex items-center gap-1">
-                🌾 Apto Celíacos
-              </span>
+              {product.badge && (
+                <span className="absolute bottom-1.5 left-1.5 text-[9px] font-black uppercase tracking-wider bg-white/95 text-slate-800 px-2 py-0.5 rounded-md border border-slate-200/80 shadow-2xs">
+                  {product.badge}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={(e) => {
@@ -567,17 +827,23 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
                   openModal()
                 }}
                 className="absolute top-1.5 right-1.5 bg-white/90 hover:bg-white text-slate-700 p-1 rounded-full shadow-xs border border-slate-200/60 transition cursor-pointer"
-                title="Ver fotos y detalle"
+                title="Ver foto y detalle"
               >
                 <Info className="w-3.5 h-3.5" />
               </button>
             </div>
           ) : (
-            /* Header Badge + Info button */
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <span className={`text-xl p-2.5 rounded-xl border ${iconMeta.bg}`}>
-                {iconMeta.emoji}
-              </span>
+            <div className="flex items-center justify-between gap-2 mb-2.5">
+              <div className="flex items-center gap-2">
+                <span className={`text-xl p-2.5 rounded-xl border ${iconMeta.bg}`}>
+                  {iconMeta.emoji}
+                </span>
+                {product.badge && (
+                  <span className="text-[9px] font-black uppercase tracking-wider bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-md border border-indigo-200/80">
+                    {product.badge}
+                  </span>
+                )}
+              </div>
               {infoText && (
                 <button
                   type="button"
@@ -591,26 +857,28 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
             </div>
           )}
 
-          <h3 className="font-extrabold text-slate-900 text-xs sm:text-sm leading-snug line-clamp-2">{name}</h3>
-          {desc && <p className="text-[10px] sm:text-xs text-slate-500 mt-1 line-clamp-2 leading-tight">{desc}</p>}
+          <h3 className="font-extrabold text-slate-900 text-xs sm:text-sm leading-snug line-clamp-2">
+            {product.name}
+          </h3>
+          {product.description && (
+            <p className="text-[10px] sm:text-xs text-slate-500 mt-1 line-clamp-2 leading-tight">
+              {product.description}
+            </p>
+          )}
         </div>
 
         <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
-          <span className="text-base sm:text-lg font-black text-slate-900 tracking-tight">{formatPrice(price)}</span>
+          <span className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
+            {formatPrice(Number(product.price) || 0)}
+          </span>
 
-          {/* Stepper Buttons */}
-          {isOutOfStock ? (
-            <span className="px-2.5 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded-full text-[10px] font-black uppercase tracking-wider">
-              Sin Stock
-            </span>
-          ) : (
           <div className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-full border border-slate-200/80">
             {qty > 0 && (
               <>
                 <button
                   type="button"
-                  onClick={() => updateQuantity(type, -1)}
-                  className="w-7 h-7 rounded-full bg-white text-slate-700 flex items-center justify-center shadow-xs active:bg-slate-200 transition"
+                  onClick={() => updateQuantity(product.product_id, -1)}
+                  className="w-7 h-7 rounded-full bg-white text-slate-700 flex items-center justify-center shadow-xs active:bg-slate-200 transition cursor-pointer"
                 >
                   <Minus className="w-3.5 h-3.5" />
                 </button>
@@ -619,13 +887,12 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
             )}
             <button
               type="button"
-              onClick={() => updateQuantity(type, 1)}
-              className="w-7 h-7 rounded-full bg-slate-900 text-white flex items-center justify-center shadow-xs active:bg-indigo-600 transition"
+              onClick={() => updateQuantity(product.product_id, 1)}
+              className="w-7 h-7 rounded-full bg-slate-900 text-white flex items-center justify-center shadow-xs active:bg-indigo-600 transition cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
-          )} 
         </div>
       </div>
     )
@@ -824,33 +1091,56 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
               </div>
             )}
 
-            {/* 2x2 GRID PRODUCT CATALOG */}
-            <section className="space-y-3">
-              <div className="flex items-center justify-between px-1">
-                <h2 className="font-black uppercase tracking-wider text-xs sm:text-sm text-slate-800">
-                  Menú Disponible
-                </h2>
-                <span className="text-xs text-slate-500 font-semibold">
-                  {totalItems > 0 ? `${totalItems} seleccionado(s)` : 'Elegí tus ítems'}
-                </span>
-              </div>
+            {/* VIANDAS PRINCIPALES */}
+            {viandaProducts.length > 0 && (
+              <section className="space-y-3">
+                <div className="flex items-center justify-between px-1">
+                  <h2 className="font-black uppercase tracking-wider text-xs sm:text-sm text-slate-800">
+                    Viandas Principales
+                  </h2>
+                  <span className="text-xs text-slate-500 font-semibold">
+                    {totalItems > 0 ? `${totalItems} seleccionado(s)` : 'Elegí tus ítems'}
+                  </span>
+                </div>
 
-              <div className="grid grid-cols-2 gap-3.5">
-                {renderProductCard('tradicional', store.combo_trad_enabled, productTradName, productTradDesc, store.combo_trad_price || 0)}
-                {renderProductCard('vegetariano', store.combo_veg_enabled, productVegName, productVegDesc, store.combo_veg_price || 0)}
-                {renderProductCard(
-                  'sintacc', 
-                  store.combo_sintacc_enabled, 
-                  productSintaccName, 
-                  productSintaccDesc, 
-                  store.combo_sintacc_price || 0, 
-                  productSintaccDetailedDesc,
-                  (isRVTraslados || isCircus) ? '/images/sintacc_packaged.jpg' : undefined,
-                  (isRVTraslados || isCircus) ? '/images/sintacc_plate.jpg' : undefined
-                )}
-                {renderProductCard('vegano', store.combo_vegan_enabled, productVeganName, productVeganDesc, store.combo_vegan_price || 0)}
-              </div>
-            </section>
+                {/* Quick Pack x2 / Mix x2 / Pack x4 selector */}
+                {renderQuickPackStrip(false)}
+
+                <div className="grid grid-cols-2 gap-3.5">
+                  {viandaProducts.map((p) => renderProductCard(p))}
+                </div>
+              </section>
+            )}
+
+            {/* CROSS-SELL: SUMÁ UN EXTRA / POSTRES / SNACKS */}
+            {extraCategories.length > 0 && (
+              <section className="bg-gradient-to-br from-amber-50/80 via-white to-rose-50/60 rounded-3xl p-4 sm:p-5 border border-amber-200/80 shadow-xs space-y-5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[10px] font-black uppercase tracking-widest text-amber-700 bg-amber-100 px-2.5 py-0.5 rounded-full inline-block mb-1">
+                      ✨ Tentate para el regreso
+                    </span>
+                    <h2 className="font-black uppercase tracking-tight text-sm sm:text-base text-slate-900">
+                      Sumá un Extra / Postres
+                    </h2>
+                    <p className="text-[11px] text-slate-500 font-medium">
+                      Podés agregarlos junto a tu vianda o pedirlos solos si ya reservaste antes.
+                    </p>
+                  </div>
+                </div>
+
+                {extraCategories.map(([category, items]) => (
+                  <div key={category} className="space-y-2.5">
+                    <h3 className="text-[11px] font-black uppercase tracking-wider text-slate-600 px-1">
+                      {category}
+                    </h3>
+                    <div className="grid grid-cols-2 gap-3.5">
+                      {items.map((p) => renderProductCard(p))}
+                    </div>
+                  </div>
+                ))}
+              </section>
+            )}
 
             {/* MOBILE ONLY: PASSENGER FORM IN LEFT COLUMN */}
             <section className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm lg:hidden space-y-3">
@@ -868,6 +1158,9 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
                   </span>
                 )}
               </div>
+              {/* MOBILE QUICK PACK UPSELL BEFORE CHECKOUT */}
+              {totalViandasSelected < 2 && renderQuickPackStrip(true)}
+
               {renderFormData()}
             </section>
 
@@ -900,33 +1193,15 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
                   <span>{totalItems} ítems</span>
                 </div>
 
-                {combos.tradicional > 0 && (
-                  <div className="flex justify-between text-xs font-semibold text-slate-700">
-                    <span>{combos.tradicional}x {productTradName}</span>
-                    <span>{formatPrice(combos.tradicional * (store.combo_trad_price || 0))}</span>
+                {selectedItems.map((item) => (
+                  <div key={item.product_id} className="flex justify-between text-xs font-semibold text-slate-700 gap-2">
+                    <span className="truncate">{item.qty}x {item.name}</span>
+                    <span className="whitespace-nowrap">{formatPrice(item.qty * (Number(item.price) || 0))}</span>
                   </div>
-                )}
+                ))}
 
-                {combos.vegetariano > 0 && (
-                  <div className="flex justify-between text-xs font-semibold text-slate-700">
-                    <span>{combos.vegetariano}x {productVegName}</span>
-                    <span>{formatPrice(combos.vegetariano * (store.combo_veg_price || 0))}</span>
-                  </div>
-                )}
-
-                {combos.sintacc > 0 && (
-                  <div className="flex justify-between text-xs font-semibold text-slate-700">
-                    <span>{combos.sintacc}x {productSintaccName}</span>
-                    <span>{formatPrice(combos.sintacc * (store.combo_sintacc_price || 0))}</span>
-                  </div>
-                )}
-
-                {combos.vegano > 0 && (
-                  <div className="flex justify-between text-xs font-semibold text-slate-700">
-                    <span>{combos.vegano}x {productVeganName}</span>
-                    <span>{formatPrice(combos.vegano * (store.combo_vegan_price || 0))}</span>
-                  </div>
-                )}
+                {/* QUICK PACK UPSELL IN DESKTOP CHECKOUT */}
+                {totalViandasSelected < 4 && renderQuickPackStrip(true)}
 
                 <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
                   <span className="text-sm font-black uppercase text-slate-900">Total a Pagar</span>
@@ -947,7 +1222,7 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
                     Conectando con Mercado Pago...
                   </>
                 ) : !isTotalSelected ? (
-                  isCircus ? "Elegí al menos 1 sándwich" : "Elegí al menos 1 combo"
+                  "Elegí al menos 1 producto"
                 ) : !isFormFilled ? (
                   "Completá tus datos arriba *"
                 ) : (
@@ -995,7 +1270,7 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
                 Conectando...
               </>
             ) : !isTotalSelected ? (
-              isCircus ? "Elegí 1 sándwich" : "Elegí 1 combo"
+              "Elegí 1 producto"
             ) : !isFormFilled ? (
               "Completá tus datos *"
             ) : (
@@ -1031,7 +1306,18 @@ Nota importante sobre el formato: Por estándares bromatológicos y de certifica
               </button>
             </div>
 
-            {/* FOTOS DEL PRODUCTO (SI APLICA) */}
+            {/* FOTO SIMPLE PARA PRODUCTOS CON 1 FOTO */}
+            {showInfoModal.primaryImage && !showInfoModal.secondaryImage && (
+              <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-50 aspect-4/3 flex items-center justify-center">
+                <img
+                  src={showInfoModal.primaryImage}
+                  alt={showInfoModal.title}
+                  className="w-full h-full object-cover"
+                />
+              </div>
+            )}
+
+            {/* FOTOS DEL PRODUCTO (GALERÍA 2 TABS PARA SIN TACC) */}
             {showInfoModal.primaryImage && showInfoModal.secondaryImage && (
               <div className="space-y-2">
                 {/* TABS DE SELECCIÓN DE VISTA */}

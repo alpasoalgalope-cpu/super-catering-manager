@@ -13,9 +13,9 @@ import VenueModal from "@/components/forms/VenueModal"
 import CompanyModal from "@/components/forms/CompanyModal"
 import CoordinatorModal from "@/components/forms/CoordinatorModal"
 import FleetModal from "@/components/forms/FleetModal"
-import LogisticTransitPlanner from "@/components/logistics/LogisticTransitPlanner"
 import { updateEventMasterAction } from "@/app/actions/events"
 import { getEventProfitability } from "@/app/actions/events"
+import { isTraficOrCombi } from "@/lib/commercial-rules-engine"
 
 // --- Helper Component ---
 function EventProfitabilityBadge({ eventId, status, refreshKey }: { eventId: string, status?: string, refreshKey?: number }) {
@@ -64,13 +64,14 @@ function EventProfitabilityBadge({ eventId, status, refreshKey }: { eventId: str
 // --- Types ---
 interface Venue { id: string; name: string; address?: string; meeting_point?: string }
 interface Coordinator { id: string; name: string; company: string; phone?: string }
-interface Vehicle { id: string; internal_name: string; plate?: string; client_id: string; vehicle_type?: string }
+interface Vehicle { id: string; internal_name: string; plate?: string; client_id: string; vehicle_type?: string; capacity?: number | null }
 interface BusAssignment { 
   id?: string; 
   vehicle_id: string; 
   coordinator_id: string; 
   client_id?: string; 
   crew_count?: number;
+  pax_projected?: number | null;
   unit_name?: string;
   coordinator_name?: string;
   observations?: string;
@@ -183,7 +184,7 @@ export default function MasterEventForm() {
       supabase.from("venues").select("*").order("name"),
       supabase.from("coordinators").select("id, name, company, phone").order("name"),
       supabase.from("clients").select("id, name, conversion_factor").order("name"),
-      supabase.from("vehicles").select("id, internal_name, plate, client_id, vehicle_type").order("internal_name"),
+      supabase.from("vehicles").select("id, internal_name, plate, client_id, vehicle_type, capacity").order("internal_name"),
       supabase.from("event_bus_assignments").select("*")
     ])
     
@@ -213,7 +214,8 @@ export default function MasterEventForm() {
           vehicle_id: b.vehicle_id,
           coordinator_id: b.coordinator_id,
           client_id: b.client_id,
-          crew_count: b.crew_count
+          crew_count: b.crew_count,
+          pax_projected: b.pax_projected != null ? Number(b.pax_projected) : null
         }))
         return { ...proj, bus_assignments: projBuses }
       })
@@ -277,22 +279,10 @@ export default function MasterEventForm() {
       const currentBuses = [...(updated[projIdx].bus_assignments || [])]
       let finalValue = value
       
-      // Auto-fill crew count when vehicle changes
+      // Auto-fill crew count when vehicle changes (Micro / Minibus = 3, solo Trafic / Combi = 2)
       if (field === 'vehicle_id') {
         const v = vehicles.find(veh => veh.id === value)
-        let crewCount = 0
-        if (v) {
-          const type = (v.vehicle_type || '').toLowerCase()
-          const name = (v.internal_name || '').toLowerCase()
-          
-          if (type === 'micro' || name.includes('bus') || name.includes('micro') || name.includes('coche')) {
-            crewCount = 3
-          } else if (type === 'trafic') {
-            crewCount = 2
-          } else if (name.includes('trafic') || name.includes('mini') || name.includes('combi')) {
-            crewCount = 2
-          }
-        }
+        const crewCount = v ? (isTraficOrCombi(v.vehicle_type, v.internal_name) ? 2 : 3) : 0
         currentBuses[busIdx] = { ...currentBuses[busIdx], vehicle_id: value, crew_count: crewCount }
       } else {
         currentBuses[busIdx] = { ...currentBuses[busIdx], [field]: value }
@@ -363,7 +353,8 @@ export default function MasterEventForm() {
                         client_id: cid,
                         vehicle_id: b.vehicle_id || null,
                         coordinator_id: b.coordinator_id || null,
-                        crew_count: b.crew_count || 0
+                        crew_count: b.crew_count || 0,
+                        pax_projected: b.pax_projected != null && Number(b.pax_projected) > 0 ? Number(b.pax_projected) : null
                      })
                   }
                 })
@@ -372,7 +363,16 @@ export default function MasterEventForm() {
           })
           if (busInserts.length > 0) {
             const { error: busErr } = await supabase.from("event_bus_assignments").insert(busInserts)
-            if (busErr) throw busErr
+            if (busErr) {
+              // Fallback si migración 040 (pax_projected) aún no se ejecutó en Supabase
+              if (busErr.message?.includes("pax_projected") || busErr.code === "PGRST204") {
+                const legacyInserts = busInserts.map(({ pax_projected: _p, ...rest }) => rest)
+                const { error: retryErr } = await supabase.from("event_bus_assignments").insert(legacyInserts)
+                if (retryErr) throw retryErr
+              } else {
+                throw busErr
+              }
+            }
           }
         }
       }
@@ -451,22 +451,11 @@ export default function MasterEventForm() {
       
       let finalBus = { ...currentBuses[busIdx], [field]: value }
 
-      // Auto-fill crew count when vehicle changes
+      // Auto-fill crew count when vehicle changes (Micro / Minibus = 3, solo Trafic / Combi = 2)
       if (field === 'vehicle_id') {
         const v = vehicles.find(veh => veh.id === value)
         if (v) {
-          const type = (v.vehicle_type || '').toLowerCase()
-          const name = (v.internal_name || '').toLowerCase()
-          
-          if (type === 'micro' || name.includes('bus') || name.includes('micro') || name.includes('coche')) {
-            finalBus.crew_count = 3
-          } else if (type === 'trafic') {
-            finalBus.crew_count = 2
-          } else if (name.includes('trafic') || name.includes('mini') || name.includes('combi')) {
-            finalBus.crew_count = 2
-          } else {
-            finalBus.crew_count = 0
-          }
+          finalBus.crew_count = isTraficOrCombi(v.vehicle_type, v.internal_name) ? 2 : 3
         }
       }
 
@@ -533,7 +522,8 @@ export default function MasterEventForm() {
                   client_id: cid,
                   vehicle_id: b.vehicle_id || null,
                   coordinator_id: b.coordinator_id || null,
-                  crew_count: b.crew_count || 0
+                  crew_count: b.crew_count || 0,
+                  pax_projected: b.pax_projected != null && Number(b.pax_projected) > 0 ? Number(b.pax_projected) : null
                 })
               }
             })
@@ -551,7 +541,16 @@ export default function MasterEventForm() {
         // Overwrite all bus assignments for this event
         await supabase.from("event_bus_assignments").delete().eq("event_id", ev.id)
         if (busInserts.length > 0) {
-          await supabase.from("event_bus_assignments").insert(busInserts)
+          const { error: busErr } = await supabase.from("event_bus_assignments").insert(busInserts)
+          if (busErr) {
+            if (busErr.message?.includes("pax_projected") || busErr.code === "PGRST204") {
+              const legacyInserts = busInserts.map(({ pax_projected: _p, ...rest }) => rest)
+              const { error: retryErr } = await supabase.from("event_bus_assignments").insert(legacyInserts)
+              if (retryErr) throw retryErr
+            } else {
+              throw busErr
+            }
+          }
         }
 
         savedProjections = results
@@ -715,22 +714,22 @@ export default function MasterEventForm() {
   )
 
   return (
-    <div className="min-h-screen bg-slate-50/50 -m-8 p-8 space-y-8 pb-32">
-      <div className="max-w-6xl mx-auto space-y-6">
+    <div className="min-h-screen space-y-4 sm:space-y-6 pb-36 md:pb-24">
+      <div className="max-w-6xl mx-auto space-y-4 sm:space-y-6">
 
       {/* HEADER */}
-      <div className="bg-white rounded-[2rem] p-6 border border-slate-100 shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <div>
+      <div className="bg-white rounded-2xl sm:rounded-[2rem] p-4 sm:p-6 border border-slate-100 shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4">
+        <div className="min-w-0">
           <div className="flex items-center gap-2 text-indigo-600 mb-1">
-            <Settings2 size={20} />
-            <span className="text-[10px] font-black uppercase tracking-widest bg-indigo-50 px-2 py-1 rounded">Gestión Operativa</span>
+            <Settings2 size={18} />
+            <span className="text-[10px] font-black uppercase tracking-widest bg-indigo-50 px-2 py-0.5 rounded">Gestión Operativa</span>
           </div>
-          <h1 className="text-3xl font-black text-slate-900 tracking-tighter">Eventos Maestros</h1>
-          <p className="text-sm text-slate-500 mt-1">Cada evento es único por Fecha + Artista + Venue. Múltiples empresas por evento.</p>
+          <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tighter">Eventos Maestros</h1>
+          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">Cada evento es único por Fecha + Artista + Venue. Múltiples empresas por evento.</p>
         </div>
         <button
           onClick={() => setShowAddForm(!showAddForm)}
-          className={`px-6 py-3 rounded-2xl font-black flex items-center gap-2 transition-all shadow-lg ${showAddForm ? 'bg-slate-100 text-slate-600' : 'bg-indigo-600 text-white hover:bg-indigo-500'}`}
+          className={`w-full sm:w-auto justify-center px-5 py-3 rounded-2xl font-black text-sm flex items-center gap-2 transition-all shadow-lg cursor-pointer shrink-0 ${showAddForm ? 'bg-slate-100 text-slate-600' : 'bg-indigo-600 text-white hover:bg-indigo-500'}`}
         >
           {showAddForm ? <X size={18} /> : <Plus size={18} />}
           {showAddForm ? 'Cancelar' : 'Nuevo Evento'}
@@ -739,51 +738,51 @@ export default function MasterEventForm() {
 
       {/* MESSAGE */}
       {message && (
-        <div className={`p-4 rounded-2xl flex items-center gap-3 font-bold text-sm ${message.type === 'success' ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' : 'bg-rose-50 text-rose-700 border border-rose-100'}`}>
-          {message.type === 'success' ? <CheckCircle2 size={18} /> : <AlertCircle size={18} />}
-          {message.text}
+        <div className={`p-3.5 sm:p-4 rounded-2xl flex items-center gap-3 font-bold text-xs sm:text-sm ${message.type === 'success' ? 'bg-emerald-50 text-emerald-700 border border-emerald-100' : 'bg-rose-50 text-rose-700 border border-rose-100'}`}>
+          {message.type === 'success' ? <CheckCircle2 size={18} className="shrink-0" /> : <AlertCircle size={18} className="shrink-0" />}
+          <span>{message.text}</span>
         </div>
       )}
 
       {/* TABS & SEARCH */}
-      <div className="flex flex-col lg:flex-row justify-between gap-6">
-        <div className="flex bg-white p-1 rounded-2xl border border-slate-200 shadow-sm w-max">
-           <button onClick={() => setView("upcoming")} className={`px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition ${view === "upcoming" ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-600'}`}>Próximos</button>
-           <button onClick={() => setView("past")} className={`px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition ${view === "past" ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-600'}`}>Pasados</button>
-           <button onClick={() => setView("all")} className={`px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition ${view === "all" ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-600'}`}>Todos</button>
+      <div className="flex flex-col lg:flex-row justify-between gap-3 sm:gap-4">
+        <div className="grid grid-cols-3 sm:flex bg-white p-1 rounded-2xl border border-slate-200 shadow-sm w-full sm:w-max">
+           <button onClick={() => setView("upcoming")} className={`px-3 sm:px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition cursor-pointer ${view === "upcoming" ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-600'}`}>Próximos</button>
+           <button onClick={() => setView("past")} className={`px-3 sm:px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition cursor-pointer ${view === "past" ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-600'}`}>Pasados</button>
+           <button onClick={() => setView("all")} className={`px-3 sm:px-6 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition cursor-pointer ${view === "all" ? 'bg-indigo-600 text-white shadow-md' : 'text-slate-400 hover:text-slate-600'}`}>Todos</button>
         </div>
 
-        <div className="relative flex-1 max-w-md">
+        <div className="relative flex-1 lg:max-w-md">
            <input 
             type="text" 
             placeholder="Buscar por Artista o Venue..."
-            className="w-full pl-12 pr-4 py-3 bg-white border border-slate-300 rounded-2xl outline-none focus:ring-4 focus:ring-indigo-500/10 focus:border-indigo-500 transition-all font-bold text-slate-900 placeholder:text-slate-400"
+            className="w-full pl-11 pr-4 py-3 bg-white border border-slate-300 rounded-2xl outline-none focus:ring-4 focus:ring-indigo-500/10 focus:border-indigo-500 transition-all font-bold text-sm text-slate-900 placeholder:text-slate-400"
             value={searchTerm}
             onChange={e => setSearchTerm(e.target.value)}
            />
-           <Search size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" />
+           <Search size={17} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
         </div>
       </div>
 
       {/* DROPDOWN FILTERS */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 bg-white p-6 rounded-[2rem] border border-slate-200 shadow-sm">
-         <div className="space-y-2">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-5 bg-white p-4 sm:p-6 rounded-2xl sm:rounded-[2rem] border border-slate-200 shadow-sm">
+         <div className="space-y-1.5">
             <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest flex items-center gap-1"><Building2 size={12}/> Empresa</label>
-            <select value={companyFilter} onChange={e=>setCompanyFilter(e.target.value)} className="w-full bg-white p-3.5 rounded-xl border border-slate-300 outline-none font-bold text-slate-900 text-xs uppercase appearance-none cursor-pointer hover:border-slate-400 transition">
+            <select value={companyFilter} onChange={e=>setCompanyFilter(e.target.value)} className="w-full bg-white p-3 rounded-xl border border-slate-300 outline-none font-bold text-slate-900 text-xs uppercase cursor-pointer hover:border-slate-400 transition">
                <option value="">Todas las Empresas</option>
                {companies.map(c => <option key={c} value={c}>{c}</option>)}
             </select>
          </div>
-         <div className="space-y-2">
+         <div className="space-y-1.5">
             <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest flex items-center gap-1"><MapPin size={12}/> Venue</label>
-            <select value={venueFilter} onChange={e=>setVenueFilter(e.target.value)} className="w-full bg-white p-3.5 rounded-xl border border-slate-300 outline-none font-bold text-slate-900 text-xs uppercase appearance-none cursor-pointer hover:border-slate-400 transition">
+            <select value={venueFilter} onChange={e=>setVenueFilter(e.target.value)} className="w-full bg-white p-3 rounded-xl border border-slate-300 outline-none font-bold text-slate-900 text-xs uppercase cursor-pointer hover:border-slate-400 transition">
                <option value="">Todos los Venues</option>
                {venues.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
             </select>
          </div>
-         <div className="space-y-2">
+         <div className="space-y-1.5">
             <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest flex items-center gap-1"><Settings2 size={12}/> Estado</label>
-            <select value={statusFilter} onChange={e=>setStatusFilter(e.target.value)} className="w-full bg-white p-3.5 rounded-xl border border-slate-300 outline-none font-bold text-slate-900 text-xs uppercase appearance-none cursor-pointer hover:border-slate-400 transition">
+            <select value={statusFilter} onChange={e=>setStatusFilter(e.target.value)} className="w-full bg-white p-3 rounded-xl border border-slate-300 outline-none font-bold text-slate-900 text-xs uppercase cursor-pointer hover:border-slate-400 transition">
                <option value="">Cualquier Estado</option>
                <option value="pendiente">Pendiente</option>
                <option value="confirmado">Confirmado</option>
@@ -795,8 +794,8 @@ export default function MasterEventForm() {
 
       {/* NEW EVENT FORM */}
       {showAddForm && (
-        <div className="bg-gradient-to-br from-indigo-50 to-white rounded-[2rem] p-8 border-2 border-indigo-200 shadow-lg space-y-6">
-          <h2 className="text-xl font-black text-indigo-900 flex items-center gap-2"><Plus size={20} /> Registrar Nuevo Evento</h2>
+        <div className="bg-gradient-to-br from-indigo-50 to-white rounded-2xl sm:rounded-[2rem] p-4 sm:p-8 border-2 border-indigo-200 shadow-lg space-y-5 sm:space-y-6">
+          <h2 className="text-lg sm:text-xl font-black text-indigo-900 flex items-center gap-2"><Plus size={20} /> Registrar Nuevo Evento</h2>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {/* Date(s) */}
@@ -922,80 +921,132 @@ export default function MasterEventForm() {
 
               return (
                 <div key={idx} className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-                  <div className="flex gap-3 items-center p-3">
-                    <div className="flex gap-2 flex-1">
-                      <select className="flex-1 p-2 border border-slate-200 rounded-xl text-sm outline-none appearance-none font-bold"
+                  <div className="flex flex-col sm:flex-row gap-2.5 sm:gap-3 sm:items-center p-3">
+                    <div className="flex gap-2 flex-1 min-w-0">
+                      <select className="flex-1 min-w-0 p-2.5 border border-slate-200 rounded-xl text-sm outline-none font-bold bg-white"
                         value={proj.company_name} onChange={e => updateDraftProjection(idx, 'company_name', e.target.value)}>
                         <option value="">-- Empresa --</option>
                         {companies.map(c => <option key={c} value={c}>{c}</option>)}
                       </select>
                       <button type="button" onClick={() => { setModalContext(-1); setCompanyModal(true) }}
-                        className="p-2 bg-slate-100 text-slate-500 rounded-xl hover:bg-slate-200 transition">
+                        className="p-2.5 bg-slate-100 text-slate-600 rounded-xl hover:bg-slate-200 transition shrink-0">
                         <Plus size={14} />
                       </button>
                     </div>
-                    <div className="flex items-center gap-2 w-32">
-                      <Users size={14} className="text-slate-400 shrink-0" />
-                      <input type="text" inputMode="numeric"
-                        className="w-full p-2 border border-slate-200 rounded-xl text-center font-black text-sm outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                        value={proj.projected_pax}
-                        onChange={e => updateDraftProjection(idx, 'projected_pax', parseInt(e.target.value.replace(/\D/g, '')) || 0)}
-                        onFocus={e => e.target.select()} />
+                    <div className="flex items-center justify-between sm:justify-end gap-2">
+                      <div className="flex items-center gap-2 flex-1 sm:flex-none sm:w-32">
+                        <Users size={14} className="text-slate-400 shrink-0" />
+                        <span className="text-[10px] font-black uppercase text-slate-400 sm:hidden">PAX</span>
+                        <input type="text" inputMode="numeric"
+                          className="w-full p-2 border border-slate-200 rounded-xl text-center font-black text-sm outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          value={proj.projected_pax}
+                          onChange={e => updateDraftProjection(idx, 'projected_pax', parseInt(e.target.value.replace(/\D/g, '')) || 0)}
+                          onFocus={e => e.target.select()} />
+                      </div>
+                      <button type="button" onClick={() => removeDraftProjection(idx)} className="p-2 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition shrink-0">
+                        <Trash2 size={16} />
+                      </button>
                     </div>
-                    <button onClick={() => removeDraftProjection(idx)} className="text-slate-300 hover:text-rose-500 transition">
-                      <Trash2 size={16} />
-                    </button>
                   </div>
 
                   {/* Logistics Sub-form */}
                   {proj.company_name && (
-                    <div className="bg-slate-50 border-t border-slate-100 p-3 space-y-2">
-                      <div className="flex items-center justify-between">
+                    <div className="bg-slate-50 border-t border-slate-100 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
                         <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center gap-1">
                           <Truck size={12} /> Logística Planificada (Micros)
                         </label>
-                        <button type="button" onClick={() => addDraftBus(idx)} className="text-indigo-600 text-[10px] font-black flex items-center gap-1 hover:underline">
+                        <button type="button" onClick={() => addDraftBus(idx)} className="text-indigo-600 text-[10px] font-black flex items-center gap-1 hover:underline shrink-0">
                           <Plus size={10} /> Agregar Micro
                         </button>
                       </div>
                       
-                      {(proj.bus_assignments || []).map((bus: any, bIdx: number) => (
-                        <div key={bIdx} className="flex items-center gap-2">
-                          <div className="flex-1 flex gap-1">
-                            <select className="w-full p-2 bg-white border border-slate-200 rounded-lg text-xs outline-none"
-                              value={bus.vehicle_id} onChange={e => updateDraftBus(idx, bIdx, 'vehicle_id', e.target.value)}>
-                              <option value="">-- Vehículo --</option>
-                              {filteredVehicles.map(v => <option key={v.id} value={v.id}>{v.internal_name} {v.plate ? `(${v.plate})` : ''}</option>)}
-                            </select>
-                            <button type="button" onClick={() => setFleetModal(true)} className="p-2 bg-slate-100 text-slate-500 rounded-lg hover:bg-slate-200 transition">
-                              <Plus size={12} />
-                            </button>
+                      {(proj.bus_assignments || []).map((bus: any, bIdx: number) => {
+                        const selectedVeh = filteredVehicles.find(v => v.id === bus.vehicle_id)
+                        return (
+                          <div key={bIdx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 p-2.5 sm:p-0 bg-white sm:bg-transparent rounded-xl border sm:border-0 border-slate-200/80 items-center">
+                            <div className="sm:col-span-4 flex gap-1 min-w-0">
+                              <select className="w-full min-w-0 p-2 bg-white border border-slate-200 rounded-lg text-xs outline-none font-semibold"
+                                value={bus.vehicle_id} onChange={e => updateDraftBus(idx, bIdx, 'vehicle_id', e.target.value)}>
+                                <option value="">-- Vehículo --</option>
+                                {filteredVehicles.map(v => <option key={v.id} value={v.id}>{v.internal_name} {v.plate ? `(${v.plate})` : ''}</option>)}
+                              </select>
+                              <button type="button" onClick={() => setFleetModal(true)} className="p-2 bg-slate-100 text-slate-500 rounded-lg hover:bg-slate-200 transition shrink-0">
+                                <Plus size={12} />
+                              </button>
+                            </div>
+                            <div className="sm:col-span-4 flex gap-1 min-w-0">
+                              <select className="w-full min-w-0 p-2 bg-white border border-slate-200 rounded-lg text-xs outline-none font-semibold"
+                                value={bus.coordinator_id} onChange={e => updateDraftBus(idx, bIdx, 'coordinator_id', e.target.value)}>
+                                <option value="">-- Coordinador --</option>
+                                {filteredCoordinators.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                              </select>
+                              <button type="button" onClick={() => setCoordModal(true)} className="p-2 bg-slate-100 text-slate-500 rounded-lg hover:bg-slate-200 transition shrink-0">
+                                <Plus size={12} />
+                              </button>
+                            </div>
+                            <div className="sm:col-span-4 flex items-center justify-between sm:justify-end gap-2">
+                              <div className="flex sm:flex-col items-center gap-1.5 sm:gap-0 flex-1 sm:w-16 sm:flex-none">
+                                <label className="text-[9px] sm:text-[8px] font-black uppercase text-indigo-500 text-center">PAX</label>
+                                <input type="text" inputMode="numeric"
+                                  placeholder={selectedVeh?.capacity ? String(selectedVeh.capacity) : "—"}
+                                  title="Pasajeros de este micro (opcional; no pisa el PAX global)"
+                                  className="w-16 sm:w-full p-1.5 sm:p-2 bg-indigo-50/40 border border-indigo-200 rounded-lg text-center font-black text-xs text-indigo-900 placeholder:text-slate-300 outline-none focus:bg-white focus:border-indigo-400"
+                                  value={bus.pax_projected != null && bus.pax_projected > 0 ? bus.pax_projected : ''}
+                                  onChange={e => {
+                                    const val = parseInt(e.target.value.replace(/\D/g, ''), 10)
+                                    updateDraftBus(idx, bIdx, 'pax_projected', val > 0 ? val : null)
+                                  }} />
+                              </div>
+                              <div className="flex sm:flex-col items-center gap-1.5 sm:gap-0 flex-1 sm:w-12 sm:flex-none">
+                                <label className="text-[9px] sm:text-[8px] font-black uppercase text-slate-400 text-center">Trip.</label>
+                                <input type="text" inputMode="numeric"
+                                  className="w-14 sm:w-full p-1.5 sm:p-2 bg-white border border-slate-200 rounded-lg text-center font-black text-xs outline-none"
+                                  value={bus.crew_count || 0}
+                                  onChange={e => updateDraftBus(idx, bIdx, 'crew_count', parseInt(e.target.value.replace(/\D/g, '')) || 0)} />
+                              </div>
+                              <button type="button" onClick={() => removeDraftBus(idx, bIdx)} className="p-1.5 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition shrink-0">
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex-1 flex gap-1">
-                            <select className="w-full p-2 bg-white border border-slate-200 rounded-lg text-xs outline-none"
-                              value={bus.coordinator_id} onChange={e => updateDraftBus(idx, bIdx, 'coordinator_id', e.target.value)}>
-                              <option value="">-- Coordinador --</option>
-                              {filteredCoordinators.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                            </select>
-                            <button type="button" onClick={() => setCoordModal(true)} className="p-2 bg-slate-100 text-slate-500 rounded-lg hover:bg-slate-200 transition">
-                              <Plus size={12} />
-                            </button>
-                          </div>
-                          <div className="flex flex-col w-12">
-                            <label className="text-[8px] font-black uppercase text-slate-400 text-center">Trip.</label>
-                            <input type="text" inputMode="numeric"
-                              className="w-full p-2 border border-slate-200 rounded-lg text-center font-black text-xs outline-none"
-                              value={bus.crew_count || 0}
-                              onChange={e => updateDraftBus(idx, bIdx, 'crew_count', parseInt(e.target.value.replace(/\D/g, '')) || 0)} />
-                          </div>
-                          <button onClick={() => removeDraftBus(idx, bIdx)} className="p-1 text-slate-300 hover:text-rose-500 transition">
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                      ))}
+                        )
+                      })}
                       {(!proj.bus_assignments || proj.bus_assignments.length === 0) && (
                         <p className="text-[10px] text-slate-400 italic">No hay logística planificada.</p>
                       )}
+                      {(() => {
+                        const assignedPax = (proj.bus_assignments || []).reduce((acc: number, b: any) => acc + (Number(b.pax_projected) || 0), 0)
+                        const busesWithPax = (proj.bus_assignments || []).filter((b: any) => Number(b.pax_projected) > 0).length
+                        const globalPax = Number(proj.projected_pax) || 0
+                        if (busesWithPax === 0) return null
+                        const diff = globalPax - assignedPax
+                        const tone = diff === 0
+                          ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                          : diff > 0
+                          ? "bg-amber-50 border-amber-200 text-amber-800"
+                          : "bg-indigo-50 border-indigo-200 text-indigo-800"
+                        return (
+                          <div className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-[11px] font-bold ${tone}`}>
+                            <span>
+                              {diff === 0
+                                ? `✓ Asignados ${assignedPax} / ${globalPax} PAX en ${busesWithPax} unidad(es)`
+                                : diff > 0
+                                ? `Asignados ${assignedPax} / ${globalPax} PAX — faltan ${diff} PAX por asignar`
+                                : `Asignados ${assignedPax} / ${globalPax} PAX (+${Math.abs(diff)} sobre el global)`}
+                            </span>
+                            {diff !== 0 && (
+                              <button
+                                type="button"
+                                onClick={() => updateDraftProjection(idx, 'projected_pax', assignedPax)}
+                                className="px-2.5 py-1 rounded-md bg-white border border-current/25 hover:bg-slate-900 hover:text-white hover:border-slate-900 transition text-[10px] font-black uppercase tracking-wider cursor-pointer"
+                              >
+                                Actualizar global a {assignedPax}
+                              </button>
+                            )}
+                          </div>
+                        )
+                      })()}
                     </div>
                   )}
                 </div>
@@ -1003,13 +1054,13 @@ export default function MasterEventForm() {
             })}
           </div>
 
-          <div className="flex justify-end gap-3 pt-4 border-t border-indigo-100">
+          <div className="flex flex-col-reverse sm:flex-row justify-end gap-2.5 sm:gap-3 pt-4 border-t border-indigo-100">
             <button onClick={() => { setShowAddForm(false); setDraft(emptyDraft) }}
-              className="px-6 py-3 rounded-2xl border border-slate-200 text-slate-600 font-bold hover:bg-slate-50 transition">
+              className="w-full sm:w-auto px-6 py-3 rounded-2xl border border-slate-200 text-slate-600 font-bold hover:bg-slate-50 transition cursor-pointer">
               Descartar
             </button>
             <button onClick={saveNewEvent} disabled={saving === "new"}
-              className="px-10 py-3 rounded-2xl bg-indigo-600 text-white font-black hover:bg-indigo-500 transition shadow-lg flex items-center gap-2 disabled:opacity-50">
+              className="w-full sm:w-auto justify-center px-8 py-3 rounded-2xl bg-indigo-600 text-white font-black hover:bg-indigo-500 transition shadow-lg flex items-center gap-2 disabled:opacity-50 cursor-pointer">
               {saving === "new" ? <Loader2 size={18} className="animate-spin" /> : <Save size={18} />}
               Crear Evento
             </button>
@@ -1017,176 +1068,200 @@ export default function MasterEventForm() {
         </div>
       )}
 
-      {/* SEARCH (OLD - REMOVED IN FAVOR OF NEW FILTERS) */}
-
       {/* EVENT LIST */}
-      <div className="space-y-3">
+      <div className="space-y-3.5">
         {sortedFilteredEvents.length === 0 && !loading && (
-          <div className="text-center py-20 bg-slate-50 rounded-[3rem] border-2 border-dashed border-slate-200">
-            <p className="text-slate-400 font-bold uppercase tracking-widest">No hay eventos registrados aún</p>
+          <div className="text-center py-16 bg-slate-50 rounded-3xl border-2 border-dashed border-slate-200">
+            <p className="text-slate-400 font-bold uppercase tracking-widest text-xs sm:text-sm">No hay eventos registrados aún</p>
           </div>
         )}
 
-        {sortedFilteredEvents.map((ev, index) => {
+        {sortedFilteredEvents.map((ev) => {
           const state = getEditState(ev)
           const isDirty = !!localEdits[ev.id]
           const isExpanded = expandedIds.has(ev.id)
           const totalPax = (state.projections || []).reduce((a: number, p: ProjectionRow) => a + (p.projected_pax || 0), 0)
-          
-          const evDate = new Date(state.event_date + 'T12:00:00')
-          const day = evDate.getDate()
-          const month = evDate.toLocaleDateString('es-AR', { month: 'short' }).toUpperCase().replace('.','')
+
+          const s = (state.status || 'pendiente').toLowerCase()
+          const statusCls = s === 'ejecutado'
+            ? 'bg-indigo-600 text-white font-bold border-indigo-700'
+            : s === 'cancelado'
+            ? 'bg-red-50 text-red-700 border-red-100'
+            : s === 'confirmado'
+            ? 'bg-emerald-50 text-emerald-700 border-emerald-100'
+            : 'bg-amber-50 text-amber-900 border-amber-200'
+
+          const toggleExpand = () => {
+            setExpandedIds(prev => {
+              const next = new Set(prev)
+              if (next.has(ev.id)) next.delete(ev.id)
+              else next.add(ev.id)
+              return next
+            })
+          }
 
           return (
-            <div key={ev.id} className={`bg-white rounded-3xl border shadow-sm transition-all hover:shadow-md ${isDirty ? 'border-indigo-400 ring-2 ring-indigo-50' : 'border-slate-200'} overflow-hidden`}>
-              {/* Event Card Layout: [Date] -> [Artist/Venue] -> [PAX] -> [Status/Action] */}
-              <div className="p-4 sm:p-6 flex flex-col md:flex-row items-start md:items-center gap-6">
+            <div key={ev.id} className={`relative bg-white rounded-2xl sm:rounded-3xl border shadow-sm transition-all hover:shadow-md ${isDirty ? 'border-indigo-400 ring-2 ring-indigo-50' : 'border-slate-200'} overflow-hidden`}>
+              {/* Today Badge */}
+              {state.event_date?.split('T')[0] === today && (
+                <div className="absolute top-2 right-2 bg-emerald-500 text-white text-[8px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-widest shadow-sm z-10">
+                  ¡HOY!
+                </div>
+              )}
 
-                {/* 1. Date Block (Now Editable) */}
-                <div className="flex flex-col items-center justify-center bg-slate-50 p-2 rounded-2xl border border-slate-100 shrink-0 min-w-[100px] hover:bg-white hover:border-indigo-200 transition-all group/date">
-                  <label className="text-[8px] font-black text-slate-400 uppercase tracking-widest mb-1 group-hover/date:text-indigo-500">Fecha Evento</label>
-                  <input 
-                    type="date"
-                    className="bg-transparent text-sm font-black text-slate-900 outline-none cursor-pointer text-center w-full"
-                    value={state.event_date || ''}
-                    onChange={e => updateEdit(ev.id, 'event_date', e.target.value)}
-                  />
+              {/* Event Card Header — Fully Mobile Responsive */}
+              <div className="p-3.5 sm:p-5 space-y-3.5">
+                {/* Top Row: Date + Artist/Venue + PAX */}
+                <div className="flex flex-col md:flex-row md:items-center gap-3 md:gap-4">
+                  {/* Mobile top utility strip: Date + PAX + Expand */}
+                  <div className="flex items-center justify-between gap-2 md:contents">
+                    <div className="flex flex-col items-center justify-center bg-slate-50 px-2.5 py-1.5 rounded-xl border border-slate-200/80 shrink-0 min-w-[130px] hover:bg-white hover:border-indigo-200 transition-all group/date">
+                      <label className="text-[8px] font-black text-slate-400 uppercase tracking-widest group-hover/date:text-indigo-500">Fecha Evento</label>
+                      <input 
+                        type="date"
+                        className="bg-transparent text-xs sm:text-sm font-black text-slate-900 outline-none cursor-pointer text-center w-full"
+                        value={state.event_date || ''}
+                        onChange={e => updateEdit(ev.id, 'event_date', e.target.value)}
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2 md:order-3 md:flex-col md:items-end shrink-0">
+                      <div className="flex items-center gap-1.5 bg-indigo-50 px-3 py-1.5 rounded-xl border border-indigo-100">
+                        <Users size={13} className="text-indigo-600 shrink-0" />
+                        <span className="text-xs sm:text-sm font-black text-indigo-900 tabular-nums whitespace-nowrap">{totalPax} PAX</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={toggleExpand}
+                        className={`md:hidden p-2 rounded-xl border transition cursor-pointer ${isExpanded ? 'bg-indigo-50 text-indigo-600 border-indigo-200' : 'bg-slate-50 text-slate-500 border-slate-200'}`}
+                        aria-label="Expandir o contraer evento"
+                      >
+                        {isExpanded ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Artist & Venue */}
+                  <div className="flex-1 min-w-0 space-y-1 md:order-2">
+                    <input
+                      className="w-full text-lg sm:text-xl font-black text-slate-900 bg-transparent outline-none focus:text-indigo-600 transition italic uppercase leading-tight"
+                      value={state.show_name || ''}
+                      onChange={e => updateEdit(ev.id, 'show_name', e.target.value)}
+                    />
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <MapPin size={13} className="text-slate-400 shrink-0" />
+                      <select
+                        className="flex-1 min-w-0 text-xs sm:text-sm font-semibold text-slate-600 bg-transparent outline-none cursor-pointer truncate"
+                        value={state.venue_id || ''}
+                        onChange={e => updateEdit(ev.id, 'venue_id', e.target.value)}
+                      >
+                        <option value="">Sin Venue</option>
+                        {venues.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+                      </select>
+                    </div>
+                    {state.event_date === today && userRole !== 'cocina' && (
+                      <EventProfitabilityBadge eventId={ev.id} status={state.status} refreshKey={refreshCounter} />
+                    )}
+                  </div>
                 </div>
 
-                {/* 2. Artist & Venue */}
-                <div className="flex-1 min-w-0 space-y-1">
-                  <input className="w-full text-xl font-black text-slate-900 bg-transparent outline-none focus:text-indigo-600 transition truncate italic uppercase"
-                    value={state.show_name || ''}
-                    onChange={e => updateEdit(ev.id, 'show_name', e.target.value)} />
-                  <div className="flex items-center gap-2">
-                    <MapPin size={12} className="text-slate-400" />
-                    <select className="flex-1 text-sm font-semibold text-slate-600 bg-transparent outline-none appearance-none cursor-pointer"
-                      value={state.venue_id || ''}
-                      onChange={e => updateEdit(ev.id, 'venue_id', e.target.value)}>
-                      <option value="">Sin Venue</option>
-                      {venues.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+                {/* Bottom Row: Status + Wrapped Action Buttons (Never clips on phone!) */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-2.5 border-t border-slate-100">
+                  <div className="w-full sm:w-40 shrink-0">
+                    <select
+                      className={`w-full text-[11px] font-black px-3.5 py-2.5 rounded-xl outline-none border transition-all text-center uppercase tracking-widest cursor-pointer ${statusCls}`}
+                      value={state.status || 'pendiente'}
+                      onChange={e => updateEdit(ev.id, 'status', e.target.value)}>
+                      <option value="pendiente">Pendiente</option>
+                      <option value="confirmado">Confirmado</option>
+                      <option value="ejecutado">Ejecutado</option>
+                      <option value="cancelado">Cancelado</option>
                     </select>
                   </div>
-                </div>
 
-                {/* 3. PAX & Performance */}
-                <div className="flex flex-col items-end gap-1 shrink-0 md:min-w-[120px]">
-                  <div className="flex items-center gap-2 bg-indigo-50 px-4 py-2 rounded-xl border border-indigo-100">
-                    <Users size={14} className="text-indigo-600" />
-                    <span className="text-sm font-black text-indigo-900 tabular-nums">{totalPax} PAX</span>
-                  </div>
-                  {(() => {
-                    let adjusted = 0
-                    state.projections?.forEach((p: any) => {
-                       const factor = conversionMap[p.company_name] || 1.0
-                       adjusted += (p.projected_pax || 0) * factor
-                    })
-                    return null
-                  })()}
-                  {state.event_date === today && userRole !== 'cocina' && (
-                    <EventProfitabilityBadge eventId={ev.id} status={state.status} refreshKey={refreshCounter} />
-                  )}
-                </div>
-
-                {/* 4. Status & Action */}
-                <div className="flex flex-row md:flex-col items-center gap-3 shrink-0 md:min-w-[150px]">
-                  {(() => {
-                    const s = (state.status || 'pendiente').toLowerCase()
-                    const cls = s === 'ejecutado'
-                      ? 'bg-indigo-600 text-white font-bold border-indigo-700'
-                      : s === 'cancelado'
-                      ? 'bg-red-50 text-red-700 border-red-100'
-                      : s === 'confirmado'
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-100'
-                      : 'bg-amber-50 text-amber-900 border-amber-200'
-                    
-                    return (
-                      <div className="relative w-full">
-                        <select
-                          className={`w-full text-[10px] font-black px-4 py-2.5 rounded-xl outline-none appearance-none border transition-all text-center uppercase tracking-widest cursor-pointer ${cls}`}
-                          value={state.status || 'pendiente'}
-                          onChange={e => updateEdit(ev.id, 'status', e.target.value)}>
-                          <option value="pendiente">Pendiente</option>
-                          <option value="confirmado">Confirmado</option>
-                          <option value="ejecutado">Ejecutado</option>
-                          <option value="cancelado">Cancelado</option>
-                        </select>
-                      </div>
-                    )
-                  })()}
-                  
-                  <div className="flex items-center gap-2">
+                  <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto sm:justify-end">
                     {isDirty && (
-                      <button onClick={() => saveEventEdits(ev)} disabled={saving === ev.id}
-                        className="px-4 py-2 bg-emerald-600 text-white font-black rounded-xl hover:bg-emerald-500 transition disabled:opacity-50 shadow-lg flex items-center gap-2">
-                        {saving === ev.id ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
+                      <button
+                        type="button"
+                        onClick={() => saveEventEdits(ev)}
+                        disabled={saving === ev.id}
+                        className="col-span-2 sm:col-span-1 justify-center px-4 py-2.5 bg-emerald-600 text-white font-black rounded-xl hover:bg-emerald-500 transition disabled:opacity-50 shadow-md flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {saving === ev.id ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
                         <span className="text-xs">Guardar</span>
                       </button>
                     )}
-                    <button onClick={() => handleDeleteEvent(ev.id)} disabled={saving === ev.id}
-                      className="p-2 text-rose-300 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition" title="Eliminar Evento">
-                      {saving === ev.id ? <Loader2 size={16} className="animate-spin" /> : <Trash2 size={20} />}
-                    </button>
                     {userRole !== 'cocina' && (
-                      <Link href={`/ventas-evento?eventId=${ev.id}`} className="px-4 py-2 bg-indigo-50 text-indigo-600 font-black rounded-xl hover:bg-indigo-100 transition shadow-sm flex items-center gap-2">
-                         <DollarSign size={16} />
-                         <span className="text-xs">Ventas</span>
+                      <Link
+                        href={`/ventas-evento?eventId=${ev.id}`}
+                        className="justify-center px-3 py-2.5 bg-indigo-50 text-indigo-700 font-black rounded-xl hover:bg-indigo-100 transition shadow-2xs flex items-center gap-1.5 text-xs"
+                      >
+                        <DollarSign size={14} className="shrink-0" />
+                        <span>Ventas</span>
                       </Link>
                     )}
-                    <Link href={`/inventario/trazabilidad?event_id=${ev.id}`} className="px-4 py-2 bg-emerald-50 text-emerald-600 font-black rounded-xl hover:bg-emerald-100 transition shadow-sm flex items-center gap-2">
-                       <Truck size={16} />
-                       <span className="text-xs">Consolidado</span>
+                    <Link
+                      href={`/inventario/trazabilidad?event_id=${ev.id}`}
+                      className="justify-center px-3 py-2.5 bg-emerald-50 text-emerald-700 font-black rounded-xl hover:bg-emerald-100 transition shadow-2xs flex items-center gap-1.5 text-xs"
+                    >
+                      <Truck size={14} className="shrink-0" />
+                      <span>Consolidado</span>
                     </Link>
-                    <Link href={`/logistica-evento?eventId=${ev.id}`} className="px-4 py-2 bg-amber-50 text-amber-800 border border-amber-200 font-black rounded-xl hover:bg-amber-100 transition shadow-sm flex items-center gap-2" title="Planificación de Tránsito & Portal GPS">
-                       <Navigation size={15} className="text-amber-600" />
-                       <span className="text-xs">Tránsito & GPS</span>
+                    <Link
+                      href={`/logistica-evento?eventId=${ev.id}`}
+                      className="justify-center px-3 py-2.5 bg-amber-50 text-amber-800 border border-amber-200 font-black rounded-xl hover:bg-amber-100 transition shadow-2xs flex items-center gap-1.5 text-xs"
+                      title="Planificación de Tránsito & Portal GPS"
+                    >
+                      <Navigation size={14} className="text-amber-600 shrink-0" />
+                      <span>Tránsito & GPS</span>
                     </Link>
-                    <button onClick={() => {
-                      setExpandedIds(prev => {
-                        const next = new Set(prev)
-                        if (next.has(ev.id)) next.delete(ev.id)
-                        else next.add(ev.id)
-                        return next
-                      })
-                    }}
-                      className={`p-2 rounded-xl transition ${isExpanded ? 'bg-indigo-50 text-indigo-600' : 'text-slate-400 hover:bg-slate-100'}`}>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteEvent(ev.id)}
+                      disabled={saving === ev.id}
+                      className="justify-center px-3 py-2.5 text-rose-500 bg-rose-50/70 sm:bg-transparent hover:text-rose-600 hover:bg-rose-50 rounded-xl transition flex items-center gap-1.5 text-xs font-bold cursor-pointer"
+                      title="Eliminar Evento"
+                    >
+                      {saving === ev.id ? <Loader2 size={15} className="animate-spin" /> : <Trash2 size={16} />}
+                      <span className="sm:hidden">Eliminar</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleExpand}
+                      className={`hidden md:flex items-center justify-center p-2 rounded-xl transition cursor-pointer ${isExpanded ? 'bg-indigo-50 text-indigo-600' : 'text-slate-400 hover:bg-slate-100'}`}
+                      title={isExpanded ? 'Contraer' : 'Expandir empresas y logística'}
+                    >
                       {isExpanded ? <ChevronUp size={20} /> : <ChevronDown size={20} />}
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* Today Badge */}
-              {state.event_date?.split('T')[0] === today && (
-                <div className="absolute top-2 right-2 bg-emerald-500 text-white text-[8px] font-black px-3 py-1 rounded-full uppercase tracking-widest shadow-sm z-10">
-                  ¡HOY!
-                </div>
-              )}
-
-              {/* Expanded: Companies */}
+              {/* Expanded: Companies & Costs */}
               {isExpanded && (
-                <div className="border-t border-slate-100 px-5 py-4 space-y-3 bg-slate-50/60 rounded-b-2xl">
-                  <div className="flex items-center justify-between mb-2">
+                <div className="border-t border-slate-100 px-3.5 sm:px-5 py-4 space-y-3.5 bg-slate-50/60">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-black text-slate-500 uppercase tracking-widest flex items-center gap-1">
                       <Building2 size={12} /> Empresas y PAX
                     </span>
                     <button onClick={() => addEditProjection(ev.id)}
-                      className="text-indigo-600 text-xs font-black flex items-center gap-1 hover:underline">
+                      className="text-indigo-600 text-xs font-black flex items-center gap-1 hover:underline cursor-pointer shrink-0">
                       <Plus size={12} /> Agregar empresa
                     </button>
                   </div>
                   
-                  <div className="flex items-center gap-4 mb-4">
+                  {/* Cost Fields — Responsive Grid */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3">
                     {/* Logistics Cost Field */}
-                    <div className="flex items-center gap-3 bg-white p-3 rounded-xl border border-slate-200 shadow-sm w-max">
-                      <Truck size={14} className="text-indigo-500" />
-                      <div className="flex flex-col">
+                    <div className="flex items-center gap-2.5 bg-white p-3 rounded-xl border border-slate-200 shadow-2xs">
+                      <Truck size={15} className="text-indigo-500 shrink-0" />
+                      <div className="flex flex-col flex-1 min-w-0">
                           <label className="text-[9px] font-black uppercase text-slate-400 tracking-widest">Logística</label>
                           <div className="flex items-center gap-1">
                             <span className="text-slate-400 text-xs font-bold">$</span>
                             <input 
                                 type="number" 
-                                className="w-24 bg-transparent outline-none font-black text-slate-700 text-sm"
+                                className="w-full bg-transparent outline-none font-black text-slate-700 text-sm"
                                 value={state.logistics_cost || ''}
                                 placeholder="0"
                                 onChange={e => updateEdit(ev.id, 'logistics_cost', Number(e.target.value) || 0)}
@@ -1196,15 +1271,15 @@ export default function MasterEventForm() {
                     </div>
 
                     {/* Extras Cost Field */}
-                    <div className="flex items-center gap-3 bg-white p-3 rounded-xl border border-amber-200 shadow-sm w-max">
-                      <Plus size={14} className="text-amber-500" />
-                      <div className="flex flex-col">
+                    <div className="flex items-center gap-2.5 bg-white p-3 rounded-xl border border-amber-200 shadow-2xs">
+                      <Plus size={15} className="text-amber-500 shrink-0" />
+                      <div className="flex flex-col flex-1 min-w-0">
                           <label className="text-[9px] font-black uppercase text-amber-500 tracking-widest">Extras (Mano de Obra)</label>
                           <div className="flex items-center gap-1">
-                            <span className="text-amber-300 text-xs font-bold">$</span>
+                            <span className="text-amber-400 text-xs font-bold">$</span>
                             <input 
                                 type="number" 
-                                className="w-24 bg-transparent outline-none font-black text-slate-700 text-sm"
+                                className="w-full bg-transparent outline-none font-black text-slate-700 text-sm"
                                 value={state.extras_cost || ''}
                                 placeholder="0"
                                 onChange={e => updateEdit(ev.id, 'extras_cost', Number(e.target.value) || 0)}
@@ -1215,15 +1290,15 @@ export default function MasterEventForm() {
 
                     {/* Commissions Cost Field */}
                     {userRole !== 'cocina' && (
-                      <div className="flex items-center gap-3 bg-white p-3 rounded-xl border border-rose-200 shadow-sm w-max">
-                        <DollarSign size={14} className="text-rose-500" />
-                        <div className="flex flex-col">
-                            <label className="text-[9px] font-black uppercase text-rose-500 tracking-widest">Comisiones (RV Traslados)</label>
+                      <div className="flex items-center gap-2.5 bg-white p-3 rounded-xl border border-rose-200 shadow-2xs">
+                        <DollarSign size={15} className="text-rose-500 shrink-0" />
+                        <div className="flex flex-col flex-1 min-w-0">
+                            <label className="text-[9px] font-black uppercase text-rose-500 tracking-widest">Comisiones (RV)</label>
                             <div className="flex items-center gap-1">
-                              <span className="text-rose-300 text-xs font-bold">$</span>
+                              <span className="text-rose-400 text-xs font-bold">$</span>
                               <input 
                                   type="number" 
-                                  className="w-24 bg-transparent outline-none font-black text-slate-700 text-sm"
+                                  className="w-full bg-transparent outline-none font-black text-slate-700 text-sm"
                                   value={state.commissions_cost || ''}
                                   placeholder="0"
                                   onChange={e => updateEdit(ev.id, 'commissions_cost', Number(e.target.value) || 0)}
@@ -1241,91 +1316,138 @@ export default function MasterEventForm() {
 
                     return (
                       <div key={idx} className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-                        <div className="flex gap-3 items-center p-3">
-                          <div className="flex gap-2 flex-1">
-                            <select className="flex-1 p-2 border border-slate-200 rounded-lg text-sm outline-none appearance-none font-bold"
+                        <div className="flex flex-col sm:flex-row gap-2.5 sm:gap-3 sm:items-center p-3">
+                          <div className="flex gap-2 flex-1 min-w-0">
+                            <select className="flex-1 min-w-0 p-2.5 border border-slate-200 rounded-lg text-sm outline-none font-bold bg-white"
                               value={proj.company_name}
                               onChange={e => updateEditProjection(ev.id, idx, 'company_name', e.target.value)}>
                               <option value="">-- Empresa --</option>
                               {companies.map(c => <option key={c} value={c}>{c}</option>)}
                             </select>
                             <button type="button" onClick={() => { setModalContext(null); setCompanyModal(true) }}
-                              className="p-2 bg-slate-100 text-slate-500 rounded-lg hover:bg-slate-200 transition">
+                              className="p-2.5 bg-slate-100 text-slate-600 rounded-lg hover:bg-slate-200 transition shrink-0">
                               <Plus size={14} />
                             </button>
                           </div>
-                          <div className="flex items-center gap-2 w-28">
-                            <Users size={12} className="text-slate-400 shrink-0" />
-                            <input type="text" inputMode="numeric"
-                              className="w-full p-2 border border-slate-200 rounded-lg text-center font-black text-sm outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                              value={proj.projected_pax}
-                              onChange={e => updateEditProjection(ev.id, idx, 'projected_pax', parseInt(e.target.value.replace(/\D/g, '')) || 0)}
-                              onFocus={e => e.target.select()} />
+                          <div className="flex items-center justify-between sm:justify-end gap-2">
+                            <div className="flex items-center gap-2 flex-1 sm:flex-none sm:w-28">
+                              <Users size={13} className="text-slate-400 shrink-0" />
+                              <span className="text-[10px] font-black uppercase text-slate-400 sm:hidden">PAX</span>
+                              <input type="text" inputMode="numeric"
+                                className="w-full p-2 border border-slate-200 rounded-lg text-center font-black text-sm outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                value={proj.projected_pax}
+                                onChange={e => updateEditProjection(ev.id, idx, 'projected_pax', parseInt(e.target.value.replace(/\D/g, '')) || 0)}
+                                onFocus={e => e.target.select()} />
+                            </div>
+                            <button type="button" onClick={() => removeEditProjection(ev.id, idx)} className="p-2 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition shrink-0">
+                              <Trash2 size={16} />
+                            </button>
                           </div>
-                          <button onClick={() => removeEditProjection(ev.id, idx)} className="text-slate-300 hover:text-rose-500 transition">
-                            <Trash2 size={16} />
-                          </button>
                         </div>
 
                         {/* Logistics Sub-form */}
                         {proj.company_name && (
-                          <div className="bg-slate-50 border-t border-slate-100 p-3 space-y-2">
-                            <div className="flex items-center justify-between">
+                          <div className="bg-slate-50 border-t border-slate-100 p-3 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
                               <label className="text-[10px] font-black text-slate-500 uppercase tracking-widest flex items-center gap-1">
                                 <Truck size={12} /> Logística Planificada (Micros)
                               </label>
-                              <button type="button" onClick={() => addEditBus(ev.id, idx)} className="text-indigo-600 text-[10px] font-black flex items-center gap-1 hover:underline">
+                              <button type="button" onClick={() => addEditBus(ev.id, idx)} className="text-indigo-600 text-[10px] font-black flex items-center gap-1 hover:underline shrink-0 cursor-pointer">
                                 <Plus size={10} /> Agregar Micro
                               </button>
                             </div>
                             
-                            {(proj.bus_assignments || []).map((bus: any, bIdx: number) => (
-                              <div key={bIdx} className="flex items-center gap-2">
-                                <div className="flex-1 flex gap-1">
-                                  <select className="w-full p-2 bg-white border border-slate-200 rounded-lg text-xs outline-none"
-                                    value={bus.vehicle_id} onChange={e => updateEditBus(ev.id, idx, bIdx, 'vehicle_id', e.target.value)}>
-                                    <option value="">-- Vehículo --</option>
-                                    {filteredVehicles.map(v => <option key={v.id} value={v.id}>{v.internal_name} {v.plate ? `(${v.plate})` : ''}</option>)}
-                                  </select>
-                                  <button type="button" onClick={() => setFleetModal(true)} className="p-2 bg-slate-100 text-slate-500 rounded-lg hover:bg-slate-200 transition">
-                                    <Plus size={12} />
-                                  </button>
+                            {(proj.bus_assignments || []).map((bus: any, bIdx: number) => {
+                              const selectedVeh = filteredVehicles.find(v => v.id === bus.vehicle_id)
+                              return (
+                                <div key={bIdx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 p-2.5 sm:p-0 bg-white sm:bg-transparent rounded-xl border sm:border-0 border-slate-200/80 items-center">
+                                  <div className="sm:col-span-4 flex gap-1 min-w-0">
+                                    <select className="w-full min-w-0 p-2 bg-white border border-slate-200 rounded-lg text-xs outline-none font-semibold"
+                                      value={bus.vehicle_id} onChange={e => updateEditBus(ev.id, idx, bIdx, 'vehicle_id', e.target.value)}>
+                                      <option value="">-- Vehículo --</option>
+                                      {filteredVehicles.map(v => <option key={v.id} value={v.id}>{v.internal_name} {v.plate ? `(${v.plate})` : ''}</option>)}
+                                    </select>
+                                    <button type="button" onClick={() => setFleetModal(true)} className="p-2 bg-slate-100 text-slate-500 rounded-lg hover:bg-slate-200 transition shrink-0">
+                                      <Plus size={12} />
+                                    </button>
+                                  </div>
+                                  <div className="sm:col-span-4 flex gap-1 min-w-0">
+                                    <select className="w-full min-w-0 p-2 bg-white border border-slate-200 rounded-lg text-xs outline-none font-semibold"
+                                      value={bus.coordinator_id} onChange={e => updateEditBus(ev.id, idx, bIdx, 'coordinator_id', e.target.value)}>
+                                      <option value="">-- Coordinador --</option>
+                                      {filteredCoordinators.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                                    </select>
+                                    <button type="button" onClick={() => setCoordModal(true)} className="p-2 bg-slate-100 text-slate-500 rounded-lg hover:bg-slate-200 transition shrink-0">
+                                      <Plus size={12} />
+                                    </button>
+                                  </div>
+                                  <div className="sm:col-span-4 flex items-center justify-between sm:justify-end gap-2">
+                                    <div className="flex sm:flex-col items-center gap-1.5 sm:gap-0 flex-1 sm:w-16 sm:flex-none">
+                                      <label className="text-[9px] sm:text-[8px] font-black uppercase text-indigo-500 text-center">PAX</label>
+                                      <input type="text" inputMode="numeric"
+                                        placeholder={selectedVeh?.capacity ? String(selectedVeh.capacity) : "—"}
+                                        title="Pasajeros de este micro (opcional; no pisa el PAX global)"
+                                        className="w-16 sm:w-full p-1.5 sm:p-2 bg-indigo-50/40 border border-indigo-200 rounded-lg text-center font-black text-xs text-indigo-900 placeholder:text-slate-300 outline-none focus:bg-white focus:border-indigo-400"
+                                        value={bus.pax_projected != null && bus.pax_projected > 0 ? bus.pax_projected : ''}
+                                        onChange={e => {
+                                          const val = parseInt(e.target.value.replace(/\D/g, ''), 10)
+                                          updateEditBus(ev.id, idx, bIdx, 'pax_projected', val > 0 ? val : null)
+                                        }} />
+                                    </div>
+                                    <div className="flex sm:flex-col items-center gap-1.5 sm:gap-0 flex-1 sm:w-12 sm:flex-none">
+                                      <label className="text-[9px] sm:text-[8px] font-black uppercase text-slate-400 text-center">Trip.</label>
+                                      <input type="text" inputMode="numeric"
+                                        className="w-14 sm:w-full p-1.5 sm:p-2 bg-white border border-slate-200 rounded-lg text-center font-black text-xs outline-none"
+                                        value={bus.crew_count || 0}
+                                        onChange={e => updateEditBus(ev.id, idx, bIdx, 'crew_count', parseInt(e.target.value.replace(/\D/g, '')) || 0)} />
+                                    </div>
+                                    <button type="button" onClick={() => removeEditBus(ev.id, idx, bIdx)} className="p-1.5 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition shrink-0">
+                                      <Trash2 size={14} />
+                                    </button>
+                                  </div>
                                 </div>
-                                <div className="flex-1 flex gap-1">
-                                  <select className="w-full p-2 bg-white border border-slate-200 rounded-lg text-xs outline-none"
-                                    value={bus.coordinator_id} onChange={e => updateEditBus(ev.id, idx, bIdx, 'coordinator_id', e.target.value)}>
-                                    <option value="">-- Coordinador --</option>
-                                    {filteredCoordinators.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                                  </select>
-                                  <button type="button" onClick={() => setCoordModal(true)} className="p-2 bg-slate-100 text-slate-500 rounded-lg hover:bg-slate-200 transition">
-                                    <Plus size={12} />
-                                  </button>
-                                </div>
-                                <div className="flex flex-col w-12">
-                                  <label className="text-[8px] font-black uppercase text-slate-400 text-center">Trip.</label>
-                                  <input type="text" inputMode="numeric"
-                                    className="w-full p-2 border border-slate-200 rounded-lg text-center font-black text-xs outline-none"
-                                    value={bus.crew_count || 0}
-                                    onChange={e => updateEditBus(ev.id, idx, bIdx, 'crew_count', parseInt(e.target.value.replace(/\D/g, '')) || 0)} />
-                                </div>
-                                <button onClick={() => removeEditBus(ev.id, idx, bIdx)} className="p-1 text-slate-300 hover:text-rose-500 transition">
-                                  <Trash2 size={14} />
-                                </button>
-                              </div>
-                            ))}
+                              )
+                            })}
                             {(!proj.bus_assignments || proj.bus_assignments.length === 0) && (
                               <p className="text-[10px] text-slate-400 italic">No hay logística planificada.</p>
                             )}
+                            {(() => {
+                              const assignedPax = (proj.bus_assignments || []).reduce((acc: number, b: any) => acc + (Number(b.pax_projected) || 0), 0)
+                              const busesWithPax = (proj.bus_assignments || []).filter((b: any) => Number(b.pax_projected) > 0).length
+                              const globalPax = Number(proj.projected_pax) || 0
+                              if (busesWithPax === 0) return null
+                              const diff = globalPax - assignedPax
+                              const tone = diff === 0
+                                ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                                : diff > 0
+                                ? "bg-amber-50 border-amber-200 text-amber-800"
+                                : "bg-indigo-50 border-indigo-200 text-indigo-800"
+                              return (
+                                <div className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-[11px] font-bold ${tone}`}>
+                                  <span>
+                                    {diff === 0
+                                      ? `✓ Asignados ${assignedPax} / ${globalPax} PAX en ${busesWithPax} unidad(es)`
+                                      : diff > 0
+                                      ? `Asignados ${assignedPax} / ${globalPax} PAX — faltan ${diff} PAX por asignar`
+                                      : `Asignados ${assignedPax} / ${globalPax} PAX (+${Math.abs(diff)} sobre el global)`}
+                                  </span>
+                                  {diff !== 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => updateEditProjection(ev.id, idx, 'projected_pax', assignedPax)}
+                                      className="px-2.5 py-1 rounded-md bg-white border border-current/25 hover:bg-slate-900 hover:text-white hover:border-slate-900 transition text-[10px] font-black uppercase tracking-wider cursor-pointer"
+                                    >
+                                      Actualizar global a {assignedPax}
+                                    </button>
+                                  )}
+                                </div>
+                              )
+                            })()}
                           </div>
                         )}
                       </div>
                     )
                   })}
-
-                  {/* PLANIFICACIÓN DE TRÁNSITO LOGÍSTICO (GOOGLE MAPS) */}
-                  <div className="mt-8 pt-6 border-t border-slate-200">
-                    <LogisticTransitPlanner eventId={ev.id} />
-                  </div>
                 </div>
               )}
             </div>
@@ -1341,23 +1463,23 @@ export default function MasterEventForm() {
         isOpen={fleetModal} 
         onClose={() => setFleetModal(false)} 
         onSuccess={() => {
-          supabase.from("vehicles").select("id, internal_name, plate, client_id, vehicle_type").order("internal_name").then(({ data }) => setVehicles(data || []))
+          supabase.from("vehicles").select("id, internal_name, plate, client_id, vehicle_type, capacity").order("internal_name").then(({ data }) => setVehicles(data || []))
         }} 
         clients={Object.entries(clientIdMap).map(([name, id]) => ({ id, name }))} 
       />
       </div>
 
-      {/* FLOATING SAVE ALL BUTTON */}
+      {/* FLOATING SAVE ALL BUTTON — Lifted above MobileBottomNav on phones */}
       {Object.keys(localEdits).length > 0 && (
-        <div className="fixed bottom-8 left-1/2 -translate-x-1/2 bg-slate-900 text-white p-4 rounded-[2.5rem] shadow-2xl flex items-center gap-6 animate-in slide-in-from-bottom-10 z-[100] border border-slate-700">
-           <div className="pl-4 text-left">
-              <p className="font-black text-sm tracking-tight text-white">Cambios masivos detectados</p>
-              <p className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest">{Object.keys(localEdits).length} eventos con modificaciones</p>
+        <div className="fixed bottom-20 md:bottom-8 inset-x-3 md:inset-x-auto md:left-1/2 md:-translate-x-1/2 bg-slate-900 text-white p-3.5 sm:p-4 rounded-2xl sm:rounded-[2.5rem] shadow-2xl flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 sm:gap-6 animate-in slide-in-from-bottom-10 z-[100] border border-slate-700">
+           <div className="sm:pl-3 text-center sm:text-left">
+              <p className="font-black text-xs sm:text-sm tracking-tight text-white">Cambios pendientes</p>
+              <p className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest">{Object.keys(localEdits).length} evento(s) con modificaciones</p>
            </div>
            <button 
               onClick={handleSaveAll} disabled={saving === "all"}
-              className="bg-indigo-600 hover:bg-indigo-500 text-white px-8 py-4 rounded-[1.5rem] font-black flex items-center gap-2 transition-all shadow-lg active:scale-95 disabled:opacity-50">
-              {saving === "all" ? <Loader2 className="animate-spin" size={20}/> : <Save size={20}/>}
+              className="bg-indigo-600 hover:bg-indigo-500 text-white px-6 py-3 sm:py-3.5 rounded-xl sm:rounded-[1.5rem] font-black text-xs sm:text-sm flex items-center justify-center gap-2 transition-all shadow-lg active:scale-95 disabled:opacity-50 cursor-pointer">
+              {saving === "all" ? <Loader2 className="animate-spin" size={18}/> : <Save size={18}/>}
               Guardar Todo Ahora
            </button>
         </div>

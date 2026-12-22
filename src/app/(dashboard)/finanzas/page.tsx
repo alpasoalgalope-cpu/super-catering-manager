@@ -1,10 +1,12 @@
-import { supabase } from "@/lib/supabase"
+import { createClient } from "@/lib/supabase/server"
 import CashFlowLedger from "@/components/finances/CashFlowLedger"
 import { DollarSign } from "lucide-react"
+import { IS_FAZON_MODE } from "@/lib/business-mode"
 
 export const dynamic = 'force-dynamic'
 
 export default async function FinanzasPage() {
+  const supabase = createClient()
   const { data: movements, error } = await supabase
     .from('cash_movements')
     .select('*')
@@ -48,11 +50,13 @@ export default async function FinanzasPage() {
           <div className="p-2 bg-indigo-100 text-indigo-600 rounded-2xl">
             <DollarSign size={32} />
           </div>
-          Libro de Caja y Finanzas
+          {IS_FAZON_MODE ? "Caja Simplificada" : "Libro de Caja y Finanzas"}
         </h1>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mt-2">
           <p className="text-sm font-bold text-slate-400 uppercase tracking-widest">
-            Sincronización con Maxirest y Auditoría de Movimientos
+            {IS_FAZON_MODE
+              ? "Ingresos y egresos operativos del modelo Fazón"
+              : "Sincronización con Maxirest y Auditoría de Movimientos"}
           </p>
           <div className="text-[10px] font-black uppercase text-indigo-600 bg-indigo-50 border border-indigo-100 px-4 py-2 rounded-2xl self-start tracking-wider flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-indigo-500 animate-pulse"></span>

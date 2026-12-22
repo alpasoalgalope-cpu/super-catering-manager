@@ -40,11 +40,107 @@ export default function SatisfaccionPage() {
   const [companyMode, setCompanyMode] = useState<"select" | "custom">("select")
   const [selectedCompany, setSelectedCompany] = useState("")
   const [customCompany, setCustomCompany] = useState("")
+  const [inputMode, setInputMode] = useState<"percentage" | "counts">("percentage")
+
+  // Percentage mode inputs (Google Forms style: total effective responses + % per category)
+  const [effectiveResponses, setEffectiveResponses] = useState<string>("")
+  const [pctExcelente, setPctExcelente] = useState<string>("")
+  const [pctMuyBueno, setPctMuyBueno] = useState<string>("")
+  const [pctBueno, setPctBueno] = useState<string>("")
+  const [pctRegular, setPctRegular] = useState<string>("")
+  const [pctMalo, setPctMalo] = useState<string>("")
+
+  // Direct vote counts mode inputs
   const [respExcelente, setRespExcelente] = useState<number | "">(0)
   const [respMuyBueno, setRespMuyBueno] = useState<number | "">(0)
   const [respBueno, setRespBueno] = useState<number | "">(0)
   const [respRegular, setRespRegular] = useState<number | "">(0)
   const [respMalo, setRespMalo] = useState<number | "">(0)
+
+  // Parse localized percentage strings ("34,8" or "34.8")
+  const parsePct = (val: string) => {
+    const cleaned = String(val || "").replace(",", ".").replace(/[^0-9.]/g, "")
+    const n = parseFloat(cleaned)
+    return Number.isFinite(n) && n > 0 ? n : 0
+  }
+
+  // Convert (effectiveResponses + 5 percentages) into exact integer vote counts summing to effectiveResponses
+  // using Largest Remainder (Hamilton) method so Google Forms 1-decimal rounding never loses/adds votes.
+  const computedFromPct = useMemo(() => {
+    const totalResp = Math.max(0, parseInt(effectiveResponses.replace(/\D/g, ""), 10) || 0)
+    const pcts = [
+      parsePct(pctExcelente),
+      parsePct(pctMuyBueno),
+      parsePct(pctBueno),
+      parsePct(pctRegular),
+      parsePct(pctMalo),
+    ]
+    const pctSum = pcts.reduce((a, b) => a + b, 0)
+
+    if (totalResp === 0 || pctSum <= 0) {
+      return { counts: [0, 0, 0, 0, 0], totalResp, pctSum }
+    }
+
+    // Normalize by pctSum so slight Google Forms rounding (e.g. 99.9% or 100.1%) still sums exactly to totalResp
+    const raw = pcts.map((p) => (p / pctSum) * totalResp)
+    const floors = raw.map((v) => Math.floor(v))
+    let remaining = totalResp - floors.reduce((a, b) => a + b, 0)
+
+    const order = raw
+      .map((v, idx) => ({ idx, frac: v - Math.floor(v) }))
+      .sort((a, b) => b.frac - a.frac)
+
+    for (let i = 0; i < order.length && remaining > 0; i++) {
+      floors[order[i].idx] += 1
+      remaining -= 1
+    }
+
+    return { counts: floors, totalResp, pctSum }
+  }, [effectiveResponses, pctExcelente, pctMuyBueno, pctBueno, pctRegular, pctMalo])
+
+  // Effective vote counts ready to preview & save depending on active inputMode
+  const activeCounts = useMemo(() => {
+    if (inputMode === "percentage") {
+      const [exc, muy, bue, reg, mal] = computedFromPct.counts
+      return { exc, muy, bue, reg, mal, total: exc + muy + bue + reg + mal }
+    }
+    const exc = Number(respExcelente) || 0
+    const muy = Number(respMuyBueno) || 0
+    const bue = Number(respBueno) || 0
+    const reg = Number(respRegular) || 0
+    const mal = Number(respMalo) || 0
+    return { exc, muy, bue, reg, mal, total: exc + muy + bue + reg + mal }
+  }, [inputMode, computedFromPct, respExcelente, respMuyBueno, respBueno, respRegular, respMalo])
+
+  const switchInputMode = (target: "percentage" | "counts") => {
+    if (target === inputMode) return
+    if (target === "counts") {
+      const [exc, muy, bue, reg, mal] = computedFromPct.counts
+      setRespExcelente(exc)
+      setRespMuyBueno(muy)
+      setRespBueno(bue)
+      setRespRegular(reg)
+      setRespMalo(mal)
+    } else {
+      const exc = Number(respExcelente) || 0
+      const muy = Number(respMuyBueno) || 0
+      const bue = Number(respBueno) || 0
+      const reg = Number(respRegular) || 0
+      const mal = Number(respMalo) || 0
+      const tot = exc + muy + bue + reg + mal
+      if (tot > 0) {
+        // Pre-fill percentages from current counts so fixing old records saved as 100% takes 1 step
+        setEffectiveResponses(String(tot))
+        const fmt = (n: number) => (n > 0 ? ((n / tot) * 100).toFixed(1).replace(".", ",") : "")
+        setPctExcelente(fmt(exc))
+        setPctMuyBueno(fmt(muy))
+        setPctBueno(fmt(bue))
+        setPctRegular(fmt(reg))
+        setPctMalo(fmt(mal))
+      }
+    }
+    setInputMode(target)
+  }
 
   // Fetch satisfaction data and event summaries on mount
   const loadData = async () => {
@@ -198,6 +294,13 @@ export default function SatisfaccionPage() {
     setCompanyMode("select")
     setSelectedCompany(salesSummary[0]?.companies[0]?.company_name || "RV Traslados")
     setCustomCompany("")
+    setInputMode("percentage")
+    setEffectiveResponses("")
+    setPctExcelente("")
+    setPctMuyBueno("")
+    setPctBueno("")
+    setPctRegular("")
+    setPctMalo("")
     setRespExcelente(0)
     setRespMuyBueno(0)
     setRespBueno(0)
@@ -233,6 +336,17 @@ export default function SatisfaccionPage() {
     setRespBueno(row.respuestas_bueno)
     setRespRegular(row.respuestas_regular)
     setRespMalo(row.respuestas_malo)
+
+    const tot = row.total_respuestas || 0
+    const fmt = (n: number) => (tot > 0 && n > 0 ? ((n / tot) * 100).toFixed(1).replace(".", ",") : "")
+    setEffectiveResponses(tot > 0 ? String(tot) : "")
+    setPctExcelente(fmt(row.respuestas_excelente))
+    setPctMuyBueno(fmt(row.respuestas_muy_bueno))
+    setPctBueno(fmt(row.respuestas_bueno))
+    setPctRegular(fmt(row.respuestas_regular))
+    setPctMalo(fmt(row.respuestas_malo))
+
+    setInputMode("counts")
     setIsModalOpen(true)
   }
 
@@ -247,16 +361,32 @@ export default function SatisfaccionPage() {
       return
     }
 
+    if (inputMode === "percentage") {
+      if (computedFromPct.totalResp <= 0) {
+        alert("Ingresá la cantidad de respuestas efectivas recibidas (ej: 23).")
+        return
+      }
+      if (computedFromPct.pctSum <= 0) {
+        alert("Ingresá al menos un porcentaje del gráfico de encuestas.")
+        return
+      }
+    }
+
+    if (activeCounts.total <= 0) {
+      alert("Ingresá al menos una opinión o respuesta recibida.")
+      return
+    }
+
     setActionLoading(true)
     const res = await saveSatisfactionAction({
       id: editingId || undefined,
       event_master_id: selectedEventId,
       company_name: finalCompany.trim(),
-      respuestas_excelente: Number(respExcelente) || 0,
-      respuestas_muy_bueno: Number(respMuyBueno) || 0,
-      respuestas_bueno: Number(respBueno) || 0,
-      respuestas_regular: Number(respRegular) || 0,
-      respuestas_malo: Number(respMalo) || 0
+      respuestas_excelente: activeCounts.exc,
+      respuestas_muy_bueno: activeCounts.muy,
+      respuestas_bueno: activeCounts.bue,
+      respuestas_regular: activeCounts.reg,
+      respuestas_malo: activeCounts.mal
     })
 
     setActionLoading(false)
@@ -802,123 +932,267 @@ export default function SatisfaccionPage() {
 
               {/* OPINIONS COUNTER SCORING */}
               <div className="space-y-4 pt-2 border-t border-slate-100">
-                <label className="text-xs font-black text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
-                  <Smile size={14} className="text-amber-500" /> 3. Cantidad de Opiniones Recibidas
-                </label>
+                <div className="flex flex-wrap justify-between items-center gap-2">
+                  <label className="text-xs font-black text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+                    <Smile size={14} className="text-amber-500" /> 3. Resultados de la Encuesta
+                  </label>
 
-                <div className="grid grid-cols-2 gap-4">
-                  {/* Excelente */}
-                  <div className="space-y-1 bg-emerald-50/20 border border-emerald-100/50 p-3.5 rounded-2xl">
-                    <label className="text-[10px] font-black text-emerald-700 uppercase tracking-widest flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500" /> Excelente
-                    </label>
-                    <input 
-                      type="number" 
-                      min="0"
-                      className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-emerald-100 text-center"
-                      value={respExcelente}
-                      onChange={e => {
-                        const val = e.target.value;
-                        setRespExcelente(val === "" ? "" : Math.max(0, parseInt(val) || 0));
-                      }}
-                    />
-                  </div>
-
-                  {/* Muy Bueno */}
-                  <div className="space-y-1 bg-blue-50/20 border border-blue-100/50 p-3.5 rounded-2xl">
-                    <label className="text-[10px] font-black text-blue-700 uppercase tracking-widest flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-blue-500" /> Muy Bueno
-                    </label>
-                    <input 
-                      type="number" 
-                      min="0"
-                      className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-blue-100 text-center"
-                      value={respMuyBueno}
-                      onChange={e => {
-                        const val = e.target.value;
-                        setRespMuyBueno(val === "" ? "" : Math.max(0, parseInt(val) || 0));
-                      }}
-                    />
-                  </div>
-
-                  {/* Bueno */}
-                  <div className="space-y-1 bg-amber-50/20 border border-amber-100/50 p-3.5 rounded-2xl">
-                    <label className="text-[10px] font-black text-amber-700 uppercase tracking-widest flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-amber-500" /> Bueno / Acep.
-                    </label>
-                    <input 
-                      type="number" 
-                      min="0"
-                      className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-amber-100 text-center"
-                      value={respBueno}
-                      onChange={e => {
-                        const val = e.target.value;
-                        setRespBueno(val === "" ? "" : Math.max(0, parseInt(val) || 0));
-                      }}
-                    />
-                  </div>
-
-                  {/* Regular */}
-                  <div className="space-y-1 bg-orange-50/20 border border-orange-100/50 p-3.5 rounded-2xl">
-                    <label className="text-[10px] font-black text-orange-700 uppercase tracking-widest flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-orange-500" /> Regular
-                    </label>
-                    <input 
-                      type="number" 
-                      min="0"
-                      className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-orange-100 text-center"
-                      value={respRegular}
-                      onChange={e => {
-                        const val = e.target.value;
-                        setRespRegular(val === "" ? "" : Math.max(0, parseInt(val) || 0));
-                      }}
-                    />
+                  {/* Input Mode Switcher */}
+                  <div className="inline-flex bg-slate-100 p-0.5 rounded-lg text-[9px] font-black uppercase">
+                    <button
+                      type="button"
+                      className={`px-2.5 py-1 rounded transition cursor-pointer ${inputMode === "percentage" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-500 hover:text-slate-800"}`}
+                      onClick={() => switchInputMode("percentage")}
+                    >
+                      Por % (Google Forms)
+                    </button>
+                    <button
+                      type="button"
+                      className={`px-2.5 py-1 rounded transition cursor-pointer ${inputMode === "counts" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-500 hover:text-slate-800"}`}
+                      onClick={() => switchInputMode("counts")}
+                    >
+                      Por Votos (Manual)
+                    </button>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
-                  {/* Malo */}
-                  <div className="space-y-1 bg-rose-50/20 border border-rose-100/50 p-3.5 rounded-2xl">
-                    <label className="text-[10px] font-black text-rose-700 uppercase tracking-widest flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-rose-500" /> Malo
-                    </label>
-                    <input 
-                      type="number" 
-                      min="0"
-                      className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-rose-100 text-center"
-                      value={respMalo}
-                      onChange={e => {
-                        const val = e.target.value;
-                        setRespMalo(val === "" ? "" : Math.max(0, parseInt(val) || 0));
-                      }}
-                    />
-                  </div>
-
-                  {/* Instant calculation summary within the form */}
-                  <div className="bg-slate-50 border border-slate-100 p-3 rounded-2xl flex flex-col justify-center">
-                    <span className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Pre-Cálculo de Calidad</span>
-                    <div className="flex items-baseline gap-1 mt-1">
-                      <span className="text-xl font-black text-slate-800">
-                        {(() => {
-                          const valExc = Number(respExcelente) || 0
-                          const valMuy = Number(respMuyBueno) || 0
-                          const valBue = Number(respBueno) || 0
-                          const valReg = Number(respRegular) || 0
-                          const valMal = Number(respMalo) || 0
-                          const tot = valExc + valMuy + valBue + valReg + valMal
-                          if (tot === 0) return 0
-                          return Math.round(
-                            ((valExc * 100) + (valMuy * 80) + (valBue * 60) + (valReg * 40) + (valMal * 10)) / tot
-                          )
-                        })()}%
-                      </span>
-                      <span className="text-[9px] font-bold text-slate-400 uppercase">Satisfacción</span>
+                {inputMode === "percentage" ? (
+                  <div className="space-y-4">
+                    {/* Respuestas Efectivas Recibidas */}
+                    <div className="bg-indigo-50/70 border border-indigo-200 p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <label className="text-[10px] font-black text-indigo-800 uppercase tracking-widest block">
+                          Respuestas Efectivas Recibidas *
+                        </label>
+                        <p className="text-[10px] text-indigo-700/80 font-medium">
+                          Copiá el número de arriba del gráfico (ej: &ldquo;23 respuestas&rdquo;).
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          placeholder="Ej: 23"
+                          className="w-24 bg-white border-2 border-indigo-300 rounded-xl text-base font-black text-indigo-950 p-2 outline-none focus:ring-2 focus:ring-indigo-200 focus:border-indigo-500 text-center"
+                          value={effectiveResponses}
+                          onChange={e => setEffectiveResponses(e.target.value.replace(/\D/g, ""))}
+                          onFocus={e => e.target.select()}
+                        />
+                        {currentUnitsSold > 0 && computedFromPct.totalResp > 0 && (
+                          <div className="text-right">
+                            <span className={`text-xs font-black block ${computedFromPct.totalResp > currentUnitsSold ? "text-amber-700" : "text-indigo-700"}`}>
+                              {Math.round((computedFromPct.totalResp / currentUnitsSold) * 100)}% tasa
+                            </span>
+                            <span className="text-[9px] font-bold text-indigo-500 block">
+                              {computedFromPct.totalResp} / {currentUnitsSold} viandas
+                            </span>
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    <span className="text-[8px] text-slate-400 font-semibold mt-0.5">
-                      Votos totales: {Number(respExcelente) + Number(respMuyBueno) + Number(respBueno) + Number(respRegular) + Number(respMalo)}
-                    </span>
+
+                    {/* 5 Percentage inputs */}
+                    <div className="grid grid-cols-2 gap-3.5">
+                      {[
+                        { label: "Excelente", dot: "bg-emerald-500", text: "text-emerald-700", box: "bg-emerald-50/20 border-emerald-100/80", ring: "focus:ring-emerald-100", val: pctExcelente, setVal: setPctExcelente, votes: computedFromPct.counts[0] },
+                        { label: "Muy Bueno", dot: "bg-blue-500", text: "text-blue-700", box: "bg-blue-50/20 border-blue-100/80", ring: "focus:ring-blue-100", val: pctMuyBueno, setVal: setPctMuyBueno, votes: computedFromPct.counts[1] },
+                        { label: "Bueno / Acep.", dot: "bg-amber-500", text: "text-amber-700", box: "bg-amber-50/20 border-amber-100/80", ring: "focus:ring-amber-100", val: pctBueno, setVal: setPctBueno, votes: computedFromPct.counts[2] },
+                        { label: "Regular", dot: "bg-orange-500", text: "text-orange-700", box: "bg-orange-50/20 border-orange-100/80", ring: "focus:ring-orange-100", val: pctRegular, setVal: setPctRegular, votes: computedFromPct.counts[3] },
+                        { label: "Malo", dot: "bg-rose-500", text: "text-rose-700", box: "bg-rose-50/20 border-rose-100/80", ring: "focus:ring-rose-100", val: pctMalo, setVal: setPctMalo, votes: computedFromPct.counts[4] },
+                      ].map((item) => (
+                        <div key={item.label} className={`space-y-1.5 border p-3 rounded-2xl ${item.box}`}>
+                          <div className="flex items-center justify-between gap-1">
+                            <label className={`text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5 ${item.text}`}>
+                              <span className={`w-2 h-2 rounded-full ${item.dot}`} /> {item.label}
+                            </label>
+                            {computedFromPct.totalResp > 0 && (
+                              <span className="text-[10px] font-black text-slate-500 bg-white px-1.5 py-0.5 rounded-md border border-slate-200/80">
+                                → {item.votes} v.
+                              </span>
+                            )}
+                          </div>
+                          <div className="relative">
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              placeholder="0"
+                              className={`w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 pr-7 outline-none focus:ring-2 text-center ${item.ring}`}
+                              value={item.val}
+                              onChange={e => item.setVal(e.target.value.replace(/[^0-9.,]/g, ""))}
+                              onFocus={e => e.target.select()}
+                            />
+                            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-black text-slate-400">%</span>
+                          </div>
+                        </div>
+                      ))}
+
+                      {/* Pre-cálculo summary card */}
+                      <div className="bg-slate-50 border border-slate-200/80 p-3 rounded-2xl flex flex-col justify-between">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Pre-Cálculo</span>
+                          {computedFromPct.pctSum > 0 && (
+                            <span className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
+                              computedFromPct.pctSum >= 98.5 && computedFromPct.pctSum <= 101.5
+                                ? "bg-emerald-100 text-emerald-700"
+                                : "bg-amber-100 text-amber-800"
+                            }`}>
+                              Σ {computedFromPct.pctSum.toFixed(1).replace(".", ",")}%
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-baseline gap-1.5 my-1">
+                          <span className="text-2xl font-black text-slate-900">
+                            {(() => {
+                              const { exc, muy, bue, reg, mal, total } = activeCounts
+                              if (total === 0) return 0
+                              return Math.round(((exc * 100) + (muy * 80) + (bue * 60) + (reg * 40) + (mal * 10)) / total)
+                            })()}%
+                          </span>
+                          <span className="text-[9px] font-bold text-slate-400 uppercase">Calidad</span>
+                        </div>
+                        <span className="text-[9px] text-slate-500 font-bold">
+                          {activeCounts.total} resp. efectivas
+                          {currentUnitsSold > 0 && activeCounts.total > 0 && (
+                            <> · <strong className="text-indigo-600">{Math.round((activeCounts.total / currentUnitsSold) * 100)}% tasa</strong></>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+
+                    {computedFromPct.pctSum > 0 && (computedFromPct.pctSum < 98.5 || computedFromPct.pctSum > 101.5) && (
+                      <div className="bg-amber-50 border border-amber-200 text-amber-800 px-3 py-2 rounded-xl text-[10px] font-bold">
+                        ⚠ Los porcentajes suman {computedFromPct.pctSum.toFixed(1).replace(".", ",")}% (deberían rondar 100%). Revisá si faltó copiar alguna porción del gráfico.
+                      </div>
+                    )}
                   </div>
-                </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-2 gap-4">
+                      {/* Excelente */}
+                      <div className="space-y-1 bg-emerald-50/20 border border-emerald-100/50 p-3.5 rounded-2xl">
+                        <label className="text-[10px] font-black text-emerald-700 uppercase tracking-widest flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500" /> Excelente (votos)
+                        </label>
+                        <input 
+                          type="number" 
+                          min="0"
+                          className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-emerald-100 text-center"
+                          value={respExcelente}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setRespExcelente(val === "" ? "" : Math.max(0, parseInt(val) || 0));
+                          }}
+                        />
+                      </div>
+
+                      {/* Muy Bueno */}
+                      <div className="space-y-1 bg-blue-50/20 border border-blue-100/50 p-3.5 rounded-2xl">
+                        <label className="text-[10px] font-black text-blue-700 uppercase tracking-widest flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-blue-500" /> Muy Bueno (votos)
+                        </label>
+                        <input 
+                          type="number" 
+                          min="0"
+                          className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-blue-100 text-center"
+                          value={respMuyBueno}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setRespMuyBueno(val === "" ? "" : Math.max(0, parseInt(val) || 0));
+                          }}
+                        />
+                      </div>
+
+                      {/* Bueno */}
+                      <div className="space-y-1 bg-amber-50/20 border border-amber-100/50 p-3.5 rounded-2xl">
+                        <label className="text-[10px] font-black text-amber-700 uppercase tracking-widest flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-amber-500" /> Bueno / Acep. (votos)
+                        </label>
+                        <input 
+                          type="number" 
+                          min="0"
+                          className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-amber-100 text-center"
+                          value={respBueno}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setRespBueno(val === "" ? "" : Math.max(0, parseInt(val) || 0));
+                          }}
+                        />
+                      </div>
+
+                      {/* Regular */}
+                      <div className="space-y-1 bg-orange-50/20 border border-orange-100/50 p-3.5 rounded-2xl">
+                        <label className="text-[10px] font-black text-orange-700 uppercase tracking-widest flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-orange-500" /> Regular (votos)
+                        </label>
+                        <input 
+                          type="number" 
+                          min="0"
+                          className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-orange-100 text-center"
+                          value={respRegular}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setRespRegular(val === "" ? "" : Math.max(0, parseInt(val) || 0));
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-4">
+                      {/* Malo */}
+                      <div className="space-y-1 bg-rose-50/20 border border-rose-100/50 p-3.5 rounded-2xl">
+                        <label className="text-[10px] font-black text-rose-700 uppercase tracking-widest flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-rose-500" /> Malo (votos)
+                        </label>
+                        <input 
+                          type="number" 
+                          min="0"
+                          className="w-full bg-white border border-slate-200 rounded-xl text-xs font-bold p-2 outline-none focus:ring-2 focus:ring-rose-100 text-center"
+                          value={respMalo}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setRespMalo(val === "" ? "" : Math.max(0, parseInt(val) || 0));
+                          }}
+                        />
+                      </div>
+
+                      {/* Instant calculation summary within the form */}
+                      <div className="bg-slate-50 border border-slate-100 p-3 rounded-2xl flex flex-col justify-center">
+                        <span className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Pre-Cálculo de Calidad</span>
+                        <div className="flex items-baseline gap-1 mt-1">
+                          <span className="text-xl font-black text-slate-800">
+                            {(() => {
+                              const { exc, muy, bue, reg, mal, total } = activeCounts
+                              if (total === 0) return 0
+                              return Math.round(((exc * 100) + (muy * 80) + (bue * 60) + (reg * 40) + (mal * 10)) / total)
+                            })()}%
+                          </span>
+                          <span className="text-[9px] font-bold text-slate-400 uppercase">Satisfacción</span>
+                        </div>
+                        <span className="text-[9px] text-slate-500 font-bold mt-0.5">
+                          Respuestas: {activeCounts.total}
+                          {currentUnitsSold > 0 && activeCounts.total > 0 && (
+                            <> ({Math.round((activeCounts.total / currentUnitsSold) * 100)}% tasa)</>
+                          )}
+                        </span>
+                      </div>
+                    </div>
+
+                    {currentUnitsSold > 0 && activeCounts.total > currentUnitsSold && (
+                      <div className="bg-amber-50 border border-amber-200 text-amber-800 p-3 rounded-xl text-[10px] font-bold flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          ⚠ Cargaste {activeCounts.total} votos pero se vendieron {currentUnitsSold} viandas. Si pusiste porcentajes en vez de votos, pasá al modo &ldquo;Por % (Google Forms)&rdquo; para poner las respuestas efectivas.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => switchInputMode("percentage")}
+                          className="px-2.5 py-1 bg-white border border-amber-300 rounded-lg text-[10px] font-black uppercase text-amber-900 hover:bg-amber-100 cursor-pointer"
+                        >
+                          Convertir con % + Respuestas
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Modal footer / Actions */}

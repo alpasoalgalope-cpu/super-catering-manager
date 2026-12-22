@@ -11,9 +11,13 @@ import {
   Users, 
   Menu, 
   Calculator,
-  User
+  User,
+  Store,
+  Wallet,
+  CalendarDays
 } from "lucide-react";
 import { useSidebar } from "./SidebarContext";
+import { IS_FAZON_MODE } from "@/lib/business-mode";
 
 export default function MobileBottomNav() {
   const pathname = usePathname();
@@ -31,12 +35,19 @@ export default function MobileBottomNav() {
     loadUser();
   }, []);
 
-  let navItems = [
-    { href: "/dashboard", label: "Inicio", icon: Home },
-    { href: "/produccion", label: "Cocina", icon: ChefHat },
-    { href: "/inventario/ordenes-compra", label: "Compras", icon: Truck },
-    { href: "/rrhh", label: "RRHH ", icon: Users },
-  ];
+  let navItems = IS_FAZON_MODE
+    ? [
+        { href: "/dashboard", label: "Inicio", icon: Home },
+        { href: "/settings/eventos", label: "Eventos", icon: CalendarDays },
+        { href: "/ventas-online", label: "Online", icon: Store },
+        { href: "/produccion", label: "Graciela", icon: ChefHat },
+      ]
+    : [
+        { href: "/dashboard", label: "Inicio", icon: Home },
+        { href: "/produccion", label: "Cocina", icon: ChefHat },
+        { href: "/inventario/ordenes-compra", label: "Compras", icon: Truck },
+        { href: "/rrhh", label: "RRHH ", icon: Users },
+      ];
 
   if (role === "cocina") {
     navItems = [

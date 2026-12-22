@@ -2,6 +2,8 @@
 
 import MonthlyScheduleCalendar from "@/components/dashboard/MonthlyScheduleCalendar";
 import ProductionCutCard from "@/components/dashboard/ProductionCutCard";
+import LogisticsScheduleCard from "@/components/dashboard/LogisticsScheduleCard";
+import WaterAndAdminDigestPanel from "@/components/dashboard/WaterAndAdminDigestPanel";
 import React, { useEffect, useState } from "react"
 import DashboardCard from "@/components/ui/DashboardCard"
 import { 
@@ -25,6 +27,7 @@ import {
   generateEventProductionPlanAction
 } from "@/app/actions/gemini-copilot"
 import { sendFirstCutProductionEmailAction } from "@/app/actions/online-sales"
+import { IS_FAZON_MODE } from "@/lib/business-mode"
 
 function slugify(text: string) {
   return text
@@ -967,33 +970,43 @@ export default function DashboardPage() {
         </div>
       )}
 
+      {/* PANEL DE CONTROL: STOCK DE BEBIDAS (7 DÍAS) + CIERRE SEMANAL ADMINISTRATIVO */}
+      <WaterAndAdminDigestPanel />
+
       {/* PANEL DE CONTROL: ESTADO DE CORTE DE PRODUCCIÓN (MAÑANA) */}
       <ProductionCutCard />
+
+      {/* PANEL DE CONTROL: AGENDA LOGÍSTICA AUTOMÁTICA (SERGIO) */}
+      <LogisticsScheduleCard />
 
       {/* CRONOGRAMA MENSUAL DE PASAJEROS Y DEMANDA (SEGUNDO LUGAR) */}
       <MonthlyScheduleCalendar events={allEvents} role={role} />
 
-      {/* Grid General con Dos Columnas Estables: Shows Próximas Semanas + Recibir esta Semana */}
+      {/* Grid General: En Modo Fazón Shows Próximas Semanas ocupa todo el ancho */}
       <div className="grid lg:grid-cols-3 gap-8 items-start">
          
          {/* COLUMNA 1 y 2: SHOWS PRÓXIMAS SEMANAS */}
-         <div className="lg:col-span-2 bg-white rounded-[3rem] border border-slate-200 p-10 md:p-14 shadow-xl shadow-slate-200/50">
+         <div className={`${IS_FAZON_MODE ? 'lg:col-span-3' : 'lg:col-span-2'} bg-white rounded-[3rem] border border-slate-200 p-10 md:p-14 shadow-xl shadow-slate-200/50`}>
            <div className="mb-12 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
              <div>
                <h3 className="text-4xl font-bold text-slate-900 tracking-tighter flex items-center gap-4">
                  <TrendingUp className="text-indigo-600" size={40} /> 
                  Shows Próximas Semanas
                </h3>
-               <p className="text-xl text-slate-500 font-medium mt-2">Seguimiento de ventas real vs. proyección para planificación de compras.</p>
+               <p className="text-xl text-slate-500 font-medium mt-2">
+                 {IS_FAZON_MODE
+                   ? "Seguimiento de ventas real vs. proyección para pedidos a Graciela y logística."
+                   : "Seguimiento de ventas real vs. proyección para planificación de compras."}
+               </p>
              </div>
              <button
                type="button"
                onClick={copyWeeklyKitchenForecast}
                className="px-5 py-3 bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-500 hover:to-teal-600 text-white rounded-2xl text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-lg shadow-emerald-500/20 transition-all active:scale-95 cursor-pointer shrink-0"
-               title="Copiar previsión semanal de producción (Martes a Martes) para enviar por WhatsApp a la cocina"
+               title="Copiar previsión semanal de producción (Martes a Martes) para enviar por WhatsApp"
              >
                <MessageCircle size={18} />
-               <span>Previsión Semanal Cocina</span>
+               <span>{IS_FAZON_MODE ? "Previsión Semanal Graciela" : "Previsión Semanal Cocina"}</span>
              </button>
            </div>
            
@@ -1034,7 +1047,8 @@ export default function DashboardPage() {
             </div>
           </div>
           
-          {/* COLUMNA 3: MERCADERÍA A RECIBIR */}
+          {/* COLUMNA 3: MERCADERÍA A RECIBIR (oculta en Modo Fazón) */}
+          {!IS_FAZON_MODE && (
           <div className="lg:col-span-1 bg-white rounded-[2.5rem] border border-slate-200 p-6 md:p-8 shadow-xl shadow-slate-200/50">
             <div className="mb-4">
               <div className="flex justify-between items-start gap-4 mb-3">
@@ -1192,6 +1206,7 @@ export default function DashboardPage() {
                <div className="absolute left-0 right-2 bottom-0 h-16 bg-gradient-to-t from-white to-transparent pointer-events-none opacity-90" />
             </div>
           </div>
+          )}
       </div>
 
       {receivingPoId && (

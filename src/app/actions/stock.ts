@@ -2,6 +2,7 @@
 
 import { supabase } from "@/lib/supabase"
 import { revalidatePath } from "next/cache"
+import { IS_FAZON_MODE, FAZON_WATER_PRODUCT_ID } from "@/lib/business-mode"
 
 /**
  * Delta-Based Stock Traceability Engine for Caterings
@@ -82,15 +83,18 @@ export async function syncStockForSaleAction(headerId: string) {
       })
     }
 
-    processCategory(u.traditional, rTrad)
-    processCategory(u.vegetarian, rVeg)
-    processCategory(u.vegana, rVegan)
-    processCategory(u.sin_tacc, rSintacc)
+    // En Modo Fazón la elaboración está tercerizada: no explotar recetas en materia prima,
+    // descontar únicamente bebidas/agua.
+    if (!IS_FAZON_MODE) {
+      processCategory(u.traditional, rTrad)
+      processCategory(u.vegetarian, rVeg)
+      processCategory(u.vegana, rVegan)
+      processCategory(u.sin_tacc, rSintacc)
+    }
     
     // Water
     if (u.water_qty > 0) {
-       const waterId = "2e452d5b-9d90-47a7-ae2e-134cc55ef7bd"
-       targetNetDeltas[waterId] = (targetNetDeltas[waterId] || 0) + u.water_qty
+       targetNetDeltas[FAZON_WATER_PRODUCT_ID] = (targetNetDeltas[FAZON_WATER_PRODUCT_ID] || 0) + u.water_qty
     }
   })
 

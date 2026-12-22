@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react"
 import { supabase } from "@/lib/supabase"
 import { syncClientPricesToFutureStoresAction } from "@/app/actions/online-sales"
+import { normalizeCommercialRule, RuleScope } from "@/lib/commercial-rules-engine"
 import { 
   Plus, 
   Trash2, 
@@ -24,12 +25,56 @@ import {
   Sparkles,
   Check,
   ToggleLeft,
-  ToggleRight
+  ToggleRight,
+  Bus
 } from "lucide-react"
 
 // --- Helper for consistent key matching ---
 function normalizeKey(str: string) {
   return str?.trim().toLowerCase().replace(/\s+/g, ' ') || ""
+}
+
+function ScopeSelector({
+  value,
+  onChange,
+  accent = "indigo",
+}: {
+  value: RuleScope
+  onChange: (next: RuleScope) => void
+  accent?: "sky" | "amber" | "blue" | "emerald" | "indigo"
+}) {
+  const activeMap: Record<string, string> = {
+    sky: "bg-sky-600 text-white shadow-xs",
+    amber: "bg-amber-600 text-white shadow-xs",
+    blue: "bg-blue-600 text-white shadow-xs",
+    emerald: "bg-emerald-600 text-white shadow-xs",
+    indigo: "bg-indigo-600 text-white shadow-xs",
+  }
+  return (
+    <div className="mt-2 pt-2 border-t border-black/5 flex items-center justify-between gap-1">
+      <span className="text-[9px] font-black uppercase tracking-wider text-slate-500">Alcance:</span>
+      <div className="inline-flex bg-white/80 p-0.5 rounded-lg border border-slate-200/80">
+        <button
+          type="button"
+          onClick={() => onChange("per_unit")}
+          className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-md transition cursor-pointer ${
+            value === "per_unit" ? activeMap[accent] : "text-slate-500 hover:text-slate-800"
+          }`}
+        >
+          Por Micro
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange("global")}
+          className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-md transition cursor-pointer ${
+            value === "global" ? activeMap[accent] : "text-slate-500 hover:text-slate-800"
+          }`}
+        >
+          Global
+        </button>
+      </div>
+    </div>
+  )
 }
 
 export default function ReglasPreciosPage() {
@@ -62,44 +107,20 @@ export default function ReglasPreciosPage() {
       const clientsDataSafe = clientsData || []
       const rulesDataSafe = rulesData || []
       
-      // AUTO-LINK: Match existing rules by name if client_id is missing & read stored local tier configs
+      // AUTO-LINK: Match existing rules by name if client_id is missing & normalize from DB (Migration 040)
       const linkedRules = rulesDataSafe.map(r => {
         let matchedClientId = r.client_id
         if (!matchedClientId && r.company_name) {
           const client = clientsDataSafe.find(c => normalizeKey(c.name) === normalizeKey(r.company_name))
           if (client) matchedClientId = client.id
         }
-
-        // Load custom tier config from localStorage if available
-        let customConfig: any = {}
-        if (typeof window !== 'undefined') {
-          try {
-            const raw = localStorage.getItem(`commercial_tier_config_${r.id}`) || 
-                        localStorage.getItem(`commercial_tier_config_${normalizeKey(r.company_name)}`)
-            if (raw) customConfig = JSON.parse(raw)
-          } catch (e) {
-            console.error(e)
-          }
-        }
-
         const matchedClient = clientsDataSafe.find(c => c.id === matchedClientId) as any
-        const isMayoristaDefault = Boolean(
-          r.company_name?.toLowerCase().includes('rock') || 
-          r.company_name?.toLowerCase().includes('terco') || 
-          matchedClient?.sale_type?.toLowerCase() === 'mayorista'
-        )
+        const normalized = normalizeCommercialRule(r, matchedClient, r.company_name)
 
-        return { 
-          ...r, 
+        return {
+          ...r,
+          ...normalized,
           client_id: matchedClientId,
-          is_mayorista: customConfig.is_mayorista ?? isMayoristaDefault,
-          tier_10_enabled: customConfig.tier_10_enabled ?? r.coordinator_included ?? true,
-          tier_10_water: customConfig.tier_10_water ?? false,
-          tier_30_enabled: customConfig.tier_30_enabled ?? r.driver_included ?? true,
-          tier_50_enabled: customConfig.tier_50_enabled ?? r.includes_water ?? true,
-          tier_70_enabled: customConfig.tier_70_enabled ?? true,
-          tier_70_bonus: customConfig.tier_70_bonus !== undefined ? Number(customConfig.tier_70_bonus) : 10000,
-          commission_per_unit: customConfig.commission_per_unit !== undefined ? Number(customConfig.commission_per_unit) : 1000
         }
       })
 
@@ -123,13 +144,23 @@ export default function ReglasPreciosPage() {
       coordinator_included: true,
       includes_water: true,
       is_mayorista: false,
+      water_on_sold: true,
+      water_on_liberated_always: false,
+      allow_sintacc_liberated: false,
       tier_10_enabled: true,
       tier_10_water: false,
+      tier_10_scope: "per_unit" as RuleScope,
+      max_liberated_tier10: 1,
       tier_30_enabled: true,
+      tier_30_scope: "global" as RuleScope,
+      max_liberated_micro: 3,
+      max_liberated_trafic: 2,
       tier_50_enabled: true,
-      tier_70_enabled: true,
+      tier_50_scope: "global" as RuleScope,
+      tier_70_enabled: false,
       tier_70_bonus: 10000,
-      commission_per_unit: 1000,
+      tier_70_scope: "per_unit" as RuleScope,
+      commission_per_unit: 0,
       isNew: true
     }
     setRules([newRule, ...rules])
@@ -139,94 +170,116 @@ export default function ReglasPreciosPage() {
     setRules(rules.map(r => r.id === id ? { ...r, [field]: value } : r))
   }
 
+  const buildRuleDbPayload = (rule: any) => {
+    const {
+      isNew,
+      id,
+      noRuleFound,
+      created_at,
+      updated_at,
+      ...rest
+    } = rule
+
+    const commVal = rest.commission_per_unit !== undefined && rest.commission_per_unit !== "" ? Number(rest.commission_per_unit) : 0
+    const bonusVal = rest.tier_70_bonus !== undefined && rest.tier_70_bonus !== "" ? Number(rest.tier_70_bonus) : 0
+
+    const fullPayload: Record<string, any> = {
+      ...rest,
+      price_base: Number(rest.price_base) || 0,
+      price_sintacc_base: Number(rest.price_sintacc_base ?? rest.price_base) || 0,
+      price_sintacc_threshold: Number(rest.price_sintacc_threshold ?? rest.price_sintacc_base ?? rest.price_base) || 0,
+      sintacc_limit_pct: Number(rest.sintacc_limit_pct) || 0,
+      free_unit_step: rest.free_unit_step ? Number(rest.free_unit_step) : null,
+
+      // Legacy synced booleans
+      coordinator_included: Boolean(rest.tier_10_enabled),
+      driver_included: Boolean(rest.tier_30_enabled),
+      includes_water: Boolean(rest.water_on_sold),
+
+      // Migration 040 columns
+      is_mayorista: Boolean(rest.is_mayorista),
+      water_on_sold: Boolean(rest.water_on_sold),
+      water_on_liberated_always: Boolean(rest.water_on_liberated_always),
+      allow_sintacc_liberated: Boolean(rest.allow_sintacc_liberated),
+      tier_10_enabled: Boolean(rest.tier_10_enabled),
+      tier_10_water: Boolean(rest.tier_10_water),
+      tier_10_scope: rest.tier_10_scope === "global" ? "global" : "per_unit",
+      max_liberated_tier10: Number.isFinite(Number(rest.max_liberated_tier10)) ? Number(rest.max_liberated_tier10) : 1,
+      tier_30_enabled: Boolean(rest.tier_30_enabled),
+      tier_30_scope: rest.tier_30_scope === "per_unit" ? "per_unit" : "global",
+      max_liberated_micro: Number.isFinite(Number(rest.max_liberated_micro)) ? Number(rest.max_liberated_micro) : 3,
+      max_liberated_trafic: Number.isFinite(Number(rest.max_liberated_trafic)) ? Number(rest.max_liberated_trafic) : 2,
+      tier_50_enabled: Boolean(rest.tier_50_enabled),
+      tier_50_scope: rest.tier_50_scope === "per_unit" ? "per_unit" : "global",
+      tier_70_enabled: Boolean(rest.tier_70_enabled),
+      tier_70_bonus: isNaN(bonusVal) ? 0 : bonusVal,
+      tier_70_scope: rest.tier_70_scope === "global" ? "global" : "per_unit",
+      commission_per_unit: isNaN(commVal) ? 0 : commVal,
+    }
+
+    return fullPayload
+  }
+
+  const persistSingleRule = async (rule: any) => {
+    const payload = buildRuleDbPayload(rule)
+    const runSave = async (dataObj: Record<string, any>) => {
+      if (rule.isNew) {
+        return supabase.from("commercial_rules").insert([dataObj])
+      }
+      return supabase.from("commercial_rules").update(dataObj).eq("id", rule.id)
+    }
+
+    let { error } = await runSave(payload)
+    // Graceful fallback only if migration 040 hasn't been executed yet
+    if (error && (error.message?.includes("tier_30_scope") || error.message?.includes("water_on_sold") || error.message?.includes("max_liberated_micro"))) {
+      const {
+        is_mayorista, water_on_sold, water_on_liberated_always, allow_sintacc_liberated,
+        tier_10_enabled, tier_10_water, tier_10_scope, max_liberated_tier10,
+        tier_30_enabled, tier_30_scope, max_liberated_micro, max_liberated_trafic,
+        tier_50_enabled, tier_50_scope, tier_70_enabled, tier_70_bonus, tier_70_scope,
+        commission_per_unit, ...legacyOnly
+      } = payload
+      const retry = await runSave(legacyOnly)
+      error = retry.error
+    }
+    if (error) throw error
+
+    // Sincronizar automáticamente con la tabla clients + futuras tiendas online
+    if (rule.company_name) {
+      const priceBase = Number(rule.price_base) || 0
+      const priceSintacc = Number(rule.price_sintacc_base) || priceBase || 0
+      const limitPct = Number(rule.sintacc_limit_pct) || 0
+      const freeStep = rule.free_unit_step ? Number(rule.free_unit_step) : null
+      const saleType = rule.is_mayorista ? 'mayorista' : 'minorista'
+
+      if (rule.client_id) {
+        await supabase.from("clients").update({
+          vianda_price: priceBase,
+          sintacc_price: priceSintacc,
+          sintacc_included_pct: limitPct,
+          free_unit_step: freeStep,
+          sale_type: saleType
+        }).eq("id", rule.client_id)
+      } else {
+        await supabase.from("clients").update({
+          vianda_price: priceBase,
+          sintacc_price: priceSintacc,
+          sintacc_included_pct: limitPct,
+          free_unit_step: freeStep,
+          sale_type: saleType
+        }).ilike("name", rule.company_name.trim())
+      }
+
+      syncClientPricesToFutureStoresAction(rule.company_name.trim(), priceBase, priceSintacc).catch(console.error)
+    }
+  }
+
   const saveRule = async (rule: any) => {
     setSaving(true)
     setMessage(null)
     try {
-      const { 
-        isNew, 
-        id, 
-        is_mayorista,
-        tier_10_enabled, 
-        tier_10_water,
-        tier_30_enabled, 
-        tier_50_enabled, 
-        tier_70_enabled, 
-        tier_70_bonus, 
-        commission_per_unit, 
-        ...ruleData 
-      } = rule
-
-      // Map tier settings to standard DB columns
-      ruleData.coordinator_included = Boolean(tier_10_enabled)
-      ruleData.driver_included = Boolean(tier_30_enabled)
-      ruleData.includes_water = Boolean(tier_50_enabled)
-
-      let error
-      
-      if (isNew) {
-        const { error: insErr } = await supabase.from("commercial_rules").insert([ruleData])
-        error = insErr
-      } else {
-        const { error: updErr } = await supabase.from("commercial_rules").update(ruleData).eq("id", id)
-        error = updErr
-      }
-
-      if (error) throw error
-
-      // Save custom tier config in localStorage for instant access across components
-      const commVal = commission_per_unit !== undefined && commission_per_unit !== "" ? Number(commission_per_unit) : 0
-      const bonusVal = tier_70_bonus !== undefined && tier_70_bonus !== "" ? Number(tier_70_bonus) : 10000
-
-      const tierConfig = {
-        is_mayorista: Boolean(is_mayorista),
-        tier_10_enabled: Boolean(tier_10_enabled),
-        tier_10_water: Boolean(tier_10_water),
-        tier_30_enabled: Boolean(tier_30_enabled),
-        tier_50_enabled: Boolean(tier_50_enabled),
-        tier_70_enabled: Boolean(tier_70_enabled),
-        tier_70_bonus: isNaN(bonusVal) ? 10000 : bonusVal,
-        commission_per_unit: isNaN(commVal) ? 0 : commVal
-      }
-
-      if (typeof window !== 'undefined') {
-        localStorage.setItem(`commercial_tier_config_${id}`, JSON.stringify(tierConfig))
-        if (rule.company_name) {
-          localStorage.setItem(`commercial_tier_config_${normalizeKey(rule.company_name)}`, JSON.stringify(tierConfig))
-        }
-      }
-
-      // Sincronizar automáticamente con la tabla clients
-      if (rule.company_name) {
-        const priceBase = Number(rule.price_base) || 0
-        const priceSintacc = Number(rule.price_sintacc_base) || priceBase || 0
-        const limitPct = Number(rule.sintacc_limit_pct) || 0
-        const freeStep = rule.free_unit_step ? Number(rule.free_unit_step) : null
-        const saleType = is_mayorista ? 'mayorista' : 'minorista'
-
-        if (rule.client_id) {
-          await supabase.from("clients").update({
-            vianda_price: priceBase,
-            sintacc_price: priceSintacc,
-            sintacc_included_pct: limitPct,
-            free_unit_step: freeStep,
-            sale_type: saleType
-          }).eq("id", rule.client_id)
-        } else {
-          await supabase.from("clients").update({
-            vianda_price: priceBase,
-            sintacc_price: priceSintacc,
-            sintacc_included_pct: limitPct,
-            free_unit_step: freeStep,
-            sale_type: saleType
-          }).ilike("name", rule.company_name.trim())
-        }
-
-        // Sincronizar también con futuras tiendas online
-        syncClientPricesToFutureStoresAction(rule.company_name.trim(), priceBase, priceSintacc).catch(console.error)
-      }
-
-      setMessage({ type: 'success', text: `Regla comercial de ${rule.company_name} guardada y sincronizada correctamente.` })
+      await persistSingleRule(rule)
+      setMessage({ type: 'success', text: `Regla comercial de ${rule.company_name} guardada en Supabase y sincronizada.` })
       fetchRules()
     } catch (err: any) {
       setMessage({ type: 'error', text: err.message })
@@ -240,82 +293,10 @@ export default function ReglasPreciosPage() {
     setMessage(null)
     try {
       for (const rule of rules) {
-        const { 
-          isNew, 
-          id, 
-          is_mayorista,
-          tier_10_enabled, 
-          tier_10_water,
-          tier_30_enabled, 
-          tier_50_enabled, 
-          tier_70_enabled, 
-          tier_70_bonus, 
-          commission_per_unit, 
-          ...ruleData 
-        } = rule
-
-        ruleData.coordinator_included = Boolean(tier_10_enabled)
-        ruleData.driver_included = Boolean(tier_30_enabled)
-        ruleData.includes_water = Boolean(tier_50_enabled)
-
-        if (isNew) {
-          await supabase.from("commercial_rules").insert([ruleData])
-        } else {
-          await supabase.from("commercial_rules").update(ruleData).eq("id", id)
-        }
-
-        const commVal = commission_per_unit !== undefined && commission_per_unit !== "" ? Number(commission_per_unit) : 0
-        const bonusVal = tier_70_bonus !== undefined && tier_70_bonus !== "" ? Number(tier_70_bonus) : 10000
-
-        const tierConfig = {
-          is_mayorista: Boolean(is_mayorista),
-          tier_10_enabled: Boolean(tier_10_enabled),
-          tier_10_water: Boolean(tier_10_water),
-          tier_30_enabled: Boolean(tier_30_enabled),
-          tier_50_enabled: Boolean(tier_50_enabled),
-          tier_70_enabled: Boolean(tier_70_enabled),
-          tier_70_bonus: isNaN(bonusVal) ? 10000 : bonusVal,
-          commission_per_unit: isNaN(commVal) ? 0 : commVal
-        }
-
-        if (typeof window !== 'undefined') {
-          localStorage.setItem(`commercial_tier_config_${id}`, JSON.stringify(tierConfig))
-          if (rule.company_name) {
-            localStorage.setItem(`commercial_tier_config_${normalizeKey(rule.company_name)}`, JSON.stringify(tierConfig))
-          }
-        }
-
-        // Sincronizar automáticamente con la tabla clients
-        if (rule.company_name) {
-          const priceBase = Number(rule.price_base) || 0
-          const priceSintacc = Number(rule.price_sintacc_base) || priceBase || 0
-          const limitPct = Number(rule.sintacc_limit_pct) || 0
-          const freeStep = rule.free_unit_step ? Number(rule.free_unit_step) : null
-          const saleType = is_mayorista ? 'mayorista' : 'minorista'
-
-          if (rule.client_id) {
-            await supabase.from("clients").update({
-              vianda_price: priceBase,
-              sintacc_price: priceSintacc,
-              sintacc_included_pct: limitPct,
-              free_unit_step: freeStep,
-              sale_type: saleType
-            }).eq("id", rule.client_id)
-          } else {
-            await supabase.from("clients").update({
-              vianda_price: priceBase,
-              sintacc_price: priceSintacc,
-              sintacc_included_pct: limitPct,
-              free_unit_step: freeStep,
-              sale_type: saleType
-            }).ilike("name", rule.company_name.trim())
-          }
-
-          syncClientPricesToFutureStoresAction(rule.company_name.trim(), priceBase, priceSintacc).catch(console.error)
-        }
+        await persistSingleRule(rule)
       }
 
-      setMessage({ type: 'success', text: '¡Todas las reglas comerciales se guardaron y sincronizaron con éxito!' })
+      setMessage({ type: 'success', text: '¡Todas las reglas comerciales se guardaron en Supabase y sincronizaron con éxito!' })
       fetchRules()
     } catch (err: any) {
       setMessage({ type: 'error', text: err.message })
@@ -341,7 +322,7 @@ export default function ReglasPreciosPage() {
   }
 
   return (
-    <div className="max-w-6xl mx-auto p-8 space-y-10">
+    <div className="max-w-6xl mx-auto p-3 sm:p-6 md:p-8 space-y-6 sm:space-y-10">
       
       {/* HEADER */}
       <div className="flex flex-wrap justify-between items-end gap-4 border-b border-slate-200 pb-8">
@@ -549,132 +530,245 @@ export default function ReglasPreciosPage() {
                {/* 4 CARDS DE LA ESCALA COMERCIAL */}
                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
                   
-                  {/* TRAMO 10%: LIBERA COORDINADOR (CON OPCIÓN DE AGUA) */}
-                  <div className={`p-4 rounded-2xl border transition-all ${rule.tier_10_enabled ? 'bg-sky-50/60 border-sky-200 text-sky-950' : 'bg-slate-50/60 border-slate-200/80 text-slate-400 opacity-60'}`}>
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-[10px] font-black uppercase px-2 py-0.5 bg-sky-100 text-sky-800 rounded-lg">
-                        10% Venta
-                      </span>
-                      <input 
-                        type="checkbox"
-                        className="w-4 h-4 accent-sky-600 cursor-pointer"
-                        checked={rule.tier_10_enabled ?? true}
-                        onChange={e => updateLocalRule(rule.id, 'tier_10_enabled', e.target.checked)}
-                      />
-                    </div>
-                    <div className="flex items-start gap-2">
-                      <Users size={16} className={rule.tier_10_enabled ? "text-sky-600 shrink-0 mt-0.5" : "text-slate-400 shrink-0 mt-0.5"} />
-                      <div className="w-full">
-                        <p className="text-xs font-bold leading-snug">Libera Coordinador</p>
-                        <p className="text-[10px] text-slate-500 font-medium mt-0.5">1 vianda de tripulación para el coordinador.</p>
-                        
-                        {/* Selector Modalidad: Solo Vianda vs Vianda + Agua */}
-                        {rule.tier_10_enabled && (
-                          <div className="mt-2.5 pt-2 border-t border-sky-200/60 flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => updateLocalRule(rule.id, 'tier_10_water', false)}
-                              className={`text-[9px] font-black px-2 py-1 rounded-lg transition flex items-center gap-1 ${
-                                !rule.tier_10_water 
-                                  ? 'bg-sky-600 text-white shadow-sm' 
-                                  : 'bg-white/80 text-sky-800 hover:bg-sky-100'
-                              }`}
-                            >
-                              🍱 Solo Vianda
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => updateLocalRule(rule.id, 'tier_10_water', true)}
-                              className={`text-[9px] font-black px-2 py-1 rounded-lg transition flex items-center gap-1 ${
-                                rule.tier_10_water 
-                                  ? 'bg-blue-600 text-white shadow-sm' 
-                                  : 'bg-white/80 text-blue-800 hover:bg-blue-100'
-                              }`}
-                            >
-                              💧 Vianda + Agua
-                            </button>
-                          </div>
-                        )}
+                  {/* TRAMO 10%: LIBERA COORDINADOR (CON OPCIÓN DE AGUA + ALCANCE) */}
+                  <div className={`p-4 rounded-2xl border transition-all flex flex-col justify-between ${rule.tier_10_enabled ? 'bg-sky-50/60 border-sky-200 text-sky-950' : 'bg-slate-50/60 border-slate-200/80 text-slate-400 opacity-60'}`}>
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-[10px] font-black uppercase px-2 py-0.5 bg-sky-100 text-sky-800 rounded-lg">
+                          10% Venta
+                        </span>
+                        <input 
+                          type="checkbox"
+                          className="w-4 h-4 accent-sky-600 cursor-pointer"
+                          checked={rule.tier_10_enabled ?? true}
+                          onChange={e => updateLocalRule(rule.id, 'tier_10_enabled', e.target.checked)}
+                        />
+                      </div>
+                      <div className="flex items-start gap-2">
+                        <Users size={16} className={rule.tier_10_enabled ? "text-sky-600 shrink-0 mt-0.5" : "text-slate-400 shrink-0 mt-0.5"} />
+                        <div className="w-full">
+                          <p className="text-xs font-bold leading-snug">Libera Coordinador</p>
+                          <p className="text-[10px] text-slate-500 font-medium mt-0.5">Libera {rule.max_liberated_tier10 ?? 1} vianda(s) al superar 10%.</p>
+                          
+                          {/* Selector Modalidad: Solo Vianda vs Vianda + Agua */}
+                          {rule.tier_10_enabled && (
+                            <div className="mt-2 pt-2 border-t border-sky-200/60 flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => updateLocalRule(rule.id, 'tier_10_water', false)}
+                                className={`text-[9px] font-black px-2 py-1 rounded-lg transition flex items-center gap-1 cursor-pointer ${
+                                  !rule.tier_10_water 
+                                    ? 'bg-sky-600 text-white shadow-sm' 
+                                    : 'bg-white/80 text-sky-800 hover:bg-sky-100'
+                                }`}
+                              >
+                                🍱 Solo Vianda
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => updateLocalRule(rule.id, 'tier_10_water', true)}
+                                className={`text-[9px] font-black px-2 py-1 rounded-lg transition flex items-center gap-1 cursor-pointer ${
+                                  rule.tier_10_water 
+                                    ? 'bg-blue-600 text-white shadow-sm' 
+                                    : 'bg-white/80 text-blue-800 hover:bg-blue-100'
+                                }`}
+                              >
+                                💧 + Agua
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
+                    {rule.tier_10_enabled && !rule.is_mayorista && (
+                      <ScopeSelector
+                        value={rule.tier_10_scope || "per_unit"}
+                        onChange={(next) => updateLocalRule(rule.id, 'tier_10_scope', next)}
+                        accent="sky"
+                      />
+                    )}
                   </div>
 
                   {/* TRAMO 30%: LIBERA CHOFERES */}
-                  <div className={`p-4 rounded-2xl border transition-all ${rule.tier_30_enabled ? 'bg-amber-50/60 border-amber-200 text-amber-950' : 'bg-slate-50/60 border-slate-200/80 text-slate-400 opacity-60'}`}>
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-[10px] font-black uppercase px-2 py-0.5 bg-amber-100 text-amber-800 rounded-lg">
-                        30% Venta
-                      </span>
-                      <input 
-                        type="checkbox"
-                        className="w-4 h-4 accent-amber-600 cursor-pointer"
-                        checked={rule.tier_30_enabled ?? true}
-                        onChange={e => updateLocalRule(rule.id, 'tier_30_enabled', e.target.checked)}
-                      />
-                    </div>
-                    <div className="flex items-start gap-2">
-                      <UserCheck size={16} className={rule.tier_30_enabled ? "text-amber-600 shrink-0 mt-0.5" : "text-slate-400 shrink-0 mt-0.5"} />
-                      <div>
-                        <p className="text-xs font-bold leading-snug">Libera Chofer/es</p>
-                        <p className="text-[10px] text-slate-500 font-medium mt-0.5">Libera viandas de choferes (1 o 2 por coche según unidad).</p>
+                  <div className={`p-4 rounded-2xl border transition-all flex flex-col justify-between ${rule.tier_30_enabled ? 'bg-amber-50/60 border-amber-200 text-amber-950' : 'bg-slate-50/60 border-slate-200/80 text-slate-400 opacity-60'}`}>
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-[10px] font-black uppercase px-2 py-0.5 bg-amber-100 text-amber-800 rounded-lg">
+                          30% Venta
+                        </span>
+                        <input 
+                          type="checkbox"
+                          className="w-4 h-4 accent-amber-600 cursor-pointer"
+                          checked={rule.tier_30_enabled ?? true}
+                          onChange={e => updateLocalRule(rule.id, 'tier_30_enabled', e.target.checked)}
+                        />
+                      </div>
+                      <div className="flex items-start gap-2">
+                        <UserCheck size={16} className={rule.tier_30_enabled ? "text-amber-600 shrink-0 mt-0.5" : "text-slate-400 shrink-0 mt-0.5"} />
+                        <div>
+                          <p className="text-xs font-bold leading-snug">Libera Chofer/es</p>
+                          <p className="text-[10px] text-slate-500 font-medium mt-0.5">
+                            Hasta {rule.max_liberated_micro ?? 3} en Micro/Minibus · {rule.max_liberated_trafic ?? 2} en Trafic/Combi.
+                          </p>
+                        </div>
                       </div>
                     </div>
+                    {rule.tier_30_enabled && !rule.is_mayorista && (
+                      <ScopeSelector
+                        value={rule.tier_30_scope || "global"}
+                        onChange={(next) => updateLocalRule(rule.id, 'tier_30_scope', next)}
+                        accent="amber"
+                      />
+                    )}
                   </div>
 
                   {/* TRAMO 50%: LIBERA AGUAS */}
-                  <div className={`p-4 rounded-2xl border transition-all ${rule.tier_50_enabled ? 'bg-blue-50/60 border-blue-200 text-blue-950' : 'bg-slate-50/60 border-slate-200/80 text-slate-400 opacity-60'}`}>
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-[10px] font-black uppercase px-2 py-0.5 bg-blue-100 text-blue-800 rounded-lg">
-                        50% Venta
-                      </span>
-                      <input 
-                        type="checkbox"
-                        className="w-4 h-4 accent-blue-600 cursor-pointer"
-                        checked={rule.tier_50_enabled ?? true}
-                        onChange={e => updateLocalRule(rule.id, 'tier_50_enabled', e.target.checked)}
-                      />
-                    </div>
-                    <div className="flex items-start gap-2">
-                      <Droplets size={16} className={rule.tier_50_enabled ? "text-blue-600 shrink-0 mt-0.5" : "text-slate-400 shrink-0 mt-0.5"} />
-                      <div>
-                        <p className="text-xs font-bold leading-snug">Libera Aguas</p>
-                        <p className="text-[10px] text-slate-500 font-medium mt-0.5">Bonificación 100% de agua para todos los pasajeros.</p>
+                  <div className={`p-4 rounded-2xl border transition-all flex flex-col justify-between ${rule.tier_50_enabled ? 'bg-blue-50/60 border-blue-200 text-blue-950' : 'bg-slate-50/60 border-slate-200/80 text-slate-400 opacity-60'}`}>
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-[10px] font-black uppercase px-2 py-0.5 bg-blue-100 text-blue-800 rounded-lg">
+                          50% Venta
+                        </span>
+                        <input 
+                          type="checkbox"
+                          className="w-4 h-4 accent-blue-600 cursor-pointer"
+                          checked={rule.tier_50_enabled ?? true}
+                          onChange={e => updateLocalRule(rule.id, 'tier_50_enabled', e.target.checked)}
+                        />
+                      </div>
+                      <div className="flex items-start gap-2">
+                        <Droplets size={16} className={rule.tier_50_enabled ? "text-blue-600 shrink-0 mt-0.5" : "text-slate-400 shrink-0 mt-0.5"} />
+                        <div>
+                          <p className="text-xs font-bold leading-snug">Libera Aguas</p>
+                          <p className="text-[10px] text-slate-500 font-medium mt-0.5">Bonifica agua también en las viandas liberadas.</p>
+                        </div>
                       </div>
                     </div>
+                    {rule.tier_50_enabled && !rule.is_mayorista && (
+                      <ScopeSelector
+                        value={rule.tier_50_scope || "global"}
+                        onChange={(next) => updateLocalRule(rule.id, 'tier_50_scope', next)}
+                        accent="blue"
+                      />
+                    )}
                   </div>
 
                   {/* TRAMO 70%: BONO COMISIÓN EXTRA */}
-                  <div className={`p-4 rounded-2xl border transition-all ${rule.tier_70_enabled ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950' : 'bg-slate-50/60 border-slate-200/80 text-slate-400 opacity-60'}`}>
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-[10px] font-black uppercase px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-lg">
-                        70% Venta
-                      </span>
-                      <input 
-                        type="checkbox"
-                        className="w-4 h-4 accent-emerald-600 cursor-pointer"
-                        checked={rule.tier_70_enabled ?? true}
-                        onChange={e => updateLocalRule(rule.id, 'tier_70_enabled', e.target.checked)}
-                      />
-                    </div>
-                    <div className="flex items-start gap-2">
-                      <Award size={16} className={rule.tier_70_enabled ? "text-emerald-600 shrink-0 mt-0.5" : "text-slate-400 shrink-0 mt-0.5"} />
-                      <div className="w-full">
-                        <div className="flex items-center justify-between">
+                  <div className={`p-4 rounded-2xl border transition-all flex flex-col justify-between ${rule.tier_70_enabled ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950' : 'bg-slate-50/60 border-slate-200/80 text-slate-400 opacity-60'}`}>
+                    <div>
+                      <div className="flex items-center justify-between mb-2">
+                        <span className="text-[10px] font-black uppercase px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-lg">
+                          70% Venta
+                        </span>
+                        <input 
+                          type="checkbox"
+                          className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                          checked={rule.tier_70_enabled ?? false}
+                          onChange={e => updateLocalRule(rule.id, 'tier_70_enabled', e.target.checked)}
+                        />
+                      </div>
+                      <div className="flex items-start gap-2">
+                        <Award size={16} className={rule.tier_70_enabled ? "text-emerald-600 shrink-0 mt-0.5" : "text-slate-400 shrink-0 mt-0.5"} />
+                        <div className="w-full">
                           <p className="text-xs font-bold leading-snug">Bono Extra Alto Rend.</p>
-                        </div>
-                        <div className="flex items-center gap-1 mt-1 bg-white/80 px-2 py-0.5 rounded-lg border border-emerald-100">
-                          <span className="text-[9px] font-black text-emerald-700">+$</span>
-                          <input 
-                            type="number"
-                            className="w-full text-xs font-black text-emerald-900 bg-transparent outline-none"
-                            value={rule.tier_70_bonus !== undefined ? rule.tier_70_bonus : 10000}
-                            onChange={e => updateLocalRule(rule.id, 'tier_70_bonus', e.target.value === '' ? '' : Number(e.target.value))}
-                          />
+                          <div className="flex items-center gap-1 mt-1 bg-white/80 px-2 py-0.5 rounded-lg border border-emerald-100">
+                            <span className="text-[9px] font-black text-emerald-700">+$</span>
+                            <input 
+                              type="number"
+                              className="w-full text-xs font-black text-emerald-900 bg-transparent outline-none"
+                              value={rule.tier_70_bonus !== undefined ? rule.tier_70_bonus : 10000}
+                              onChange={e => updateLocalRule(rule.id, 'tier_70_bonus', e.target.value === '' ? '' : Number(e.target.value))}
+                            />
+                          </div>
                         </div>
                       </div>
                     </div>
+                    {rule.tier_70_enabled && !rule.is_mayorista && (
+                      <ScopeSelector
+                        value={rule.tier_70_scope || "per_unit"}
+                        onChange={(next) => updateLocalRule(rule.id, 'tier_70_scope', next)}
+                        accent="emerald"
+                      />
+                    )}
                   </div>
 
+               </div>
+
+               {/* TOPES DE LIBERADOS POR VEHÍCULO Y POLÍTICA DE BEBIDAS */}
+               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3 pt-2">
+                  <div className="flex items-center justify-between p-3 bg-slate-50 border border-slate-200/80 rounded-2xl">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Bus size={14} className="text-indigo-600 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-bold text-slate-800 truncate">Micro / Minibus</p>
+                        <p className="text-[9px] text-slate-400">Máx. liberadas</p>
+                      </div>
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      className="w-12 p-1.5 bg-white border border-slate-200 rounded-xl font-black text-indigo-700 text-center text-xs outline-none"
+                      value={rule.max_liberated_micro ?? 3}
+                      onChange={e => updateLocalRule(rule.id, 'max_liberated_micro', Number(e.target.value) || 0)}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between p-3 bg-slate-50 border border-slate-200/80 rounded-2xl">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Bus size={14} className="text-amber-600 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-bold text-slate-800 truncate">Trafic / Combi</p>
+                        <p className="text-[9px] text-slate-400">Máx. liberadas</p>
+                      </div>
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      className="w-12 p-1.5 bg-white border border-slate-200 rounded-xl font-black text-amber-700 text-center text-xs outline-none"
+                      value={rule.max_liberated_trafic ?? 2}
+                      onChange={e => updateLocalRule(rule.id, 'max_liberated_trafic', Number(e.target.value) || 0)}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between p-3 bg-slate-50 border border-slate-200/80 rounded-2xl">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-bold text-slate-800 truncate">Tope Tramo 10%</p>
+                      <p className="text-[9px] text-slate-400">Coordi / 1ra lib.</p>
+                    </div>
+                    <input
+                      type="number"
+                      min={0}
+                      className="w-12 p-1.5 bg-white border border-slate-200 rounded-xl font-black text-sky-700 text-center text-xs outline-none"
+                      value={rule.max_liberated_tier10 ?? 1}
+                      onChange={e => updateLocalRule(rule.id, 'max_liberated_tier10', Number(e.target.value) || 0)}
+                    />
+                  </div>
+
+                  <label className="flex items-center justify-between p-3 bg-sky-50/50 border border-sky-200/70 rounded-2xl cursor-pointer">
+                    <div className="min-w-0 pr-2">
+                      <p className="text-[11px] font-bold text-slate-800 truncate">Agua en vendidas</p>
+                      <p className="text-[9px] text-slate-500">Combo con bebida</p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="w-4 h-4 accent-sky-600 cursor-pointer shrink-0"
+                      checked={Boolean(rule.water_on_sold)}
+                      onChange={e => updateLocalRule(rule.id, 'water_on_sold', e.target.checked)}
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between p-3 bg-blue-50/50 border border-blue-200/70 rounded-2xl cursor-pointer">
+                    <div className="min-w-0 pr-2">
+                      <p className="text-[11px] font-bold text-slate-800 truncate">Agua siempre lib.</p>
+                      <p className="text-[9px] text-slate-500">Sin esperar 50%</p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="w-4 h-4 accent-blue-600 cursor-pointer shrink-0"
+                      checked={Boolean(rule.water_on_liberated_always)}
+                      onChange={e => updateLocalRule(rule.id, 'water_on_liberated_always', e.target.checked)}
+                    />
+                  </label>
                </div>
 
                {/* AJUSTES ADICIONALES: SIN TACC Y PASO FIJO */}

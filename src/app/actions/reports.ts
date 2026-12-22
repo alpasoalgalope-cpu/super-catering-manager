@@ -2,6 +2,34 @@
 import { supabase } from "@/lib/supabase"
 import { createClient } from "@/lib/supabase/server"
 
+// Helper to avoid PostgREST/Undici 16KB URL header overflow when filtering .in() with 200+ UUIDs
+async function fetchInBatches<T = any>(
+  client: any,
+  table: string,
+  selectCols: string,
+  column: string,
+  ids: string[],
+  applyExtra?: (q: any) => any,
+  batchSize = 80
+): Promise<T[]> {
+  if (!ids || ids.length === 0) return []
+  const uniqueIds = Array.from(new Set(ids.filter(Boolean)))
+  const batches: string[][] = []
+  for (let i = 0; i < uniqueIds.length; i += batchSize) {
+    batches.push(uniqueIds.slice(i, i + batchSize))
+  }
+  const results = await Promise.all(
+    batches.map(async (batch) => {
+      let query = client.from(table).select(selectCols).in(column, batch)
+      if (applyExtra) query = applyExtra(query)
+      const { data, error } = await query
+      if (error) throw error
+      return (data || []) as T[]
+    })
+  )
+  return results.flat()
+}
+
 export interface ReportRow {
   id: string; // header id
   fecha: string;
@@ -12,6 +40,7 @@ export interface ReportRow {
   pax_proyectado: number; // venta proyectada
   unidades_vendidas: number;
   unidades_liberadas: number;
+  aguas_entregadas: number;
   total_unidades: number;
   trad_qty: number;
   trad_pct: number;
@@ -53,19 +82,23 @@ export async function getReportsDataAction(): Promise<{ data?: ReportRow[], erro
     // 2. Fetch clients to map company_name to client_id and get conversion factors
     const { data: clients } = await supabase.from('clients').select('id, name, conversion_factor');
     
-    // 3. Fetch bus assignments for these events to get unit-level coordinators
-    const { data: assignments } = await supabase
-      .from('event_bus_assignments')
-      .select('event_id, client_id, coordinators(name)')
-      .in('event_id', eventIds);
-
-    // 4. Fetch sales units for category aggregation
-    const { data: units, error: uErr } = await supabase
-      .from('event_sales_units')
-      .select('header_id, sold_qty, liberated_qty, traditional, vegetarian, vegana, sin_tacc')
-      .in('header_id', headerIds)
-
-    if (uErr) throw uErr;
+    // 3. Fetch bus assignments & sales units in safe batches (prevents 16KB URL header overflow)
+    const [assignments, units] = await Promise.all([
+      fetchInBatches(
+        supabase,
+        'event_bus_assignments',
+        'event_id, client_id, coordinators(name)',
+        'event_id',
+        eventIds
+      ),
+      fetchInBatches(
+        supabase,
+        'event_sales_units',
+        'header_id, sold_qty, liberated_qty, water_qty, traditional, vegetarian, vegana, sin_tacc',
+        'header_id',
+        headerIds
+      )
+    ]);
 
     // 5. Aggregate data
     const reportData: ReportRow[] = [];
@@ -78,6 +111,7 @@ export async function getReportsDataAction(): Promise<{ data?: ReportRow[], erro
       
       let sold = 0;
       let liberated = 0;
+      let water = 0;
       let trad = 0;
       let veg = 0;
       let vegan = 0;
@@ -86,6 +120,7 @@ export async function getReportsDataAction(): Promise<{ data?: ReportRow[], erro
       headerUnits.forEach(u => {
         sold += (Number(u.sold_qty) || 0);
         liberated += (Number(u.liberated_qty) || 0);
+        water += (Number(u.water_qty) || 0);
         trad += (Number(u.traditional) || 0);
         veg += (Number(u.vegetarian) || 0);
         vegan += (Number(u.vegana) || 0);
@@ -123,6 +158,7 @@ export async function getReportsDataAction(): Promise<{ data?: ReportRow[], erro
         pax_proyectado: (Number(header.pax_projected) || 0) * factor,
         unidades_vendidas: sold,
         unidades_liberadas: liberated,
+        aguas_entregadas: water,
         total_unidades: totalUnidades,
         trad_qty: trad,
         trad_pct: calcPct(trad),
@@ -158,7 +194,24 @@ export interface RVCoordinatorPerformance {
   promedio_unidades_evento: number;
 }
 
-export async function getRVTrasladosReportAction(): Promise<{ data?: RVCoordinatorPerformance[], error?: string }> {
+export interface RVTrasladosPeriodSummary {
+  eventos: number;
+  vendidas: number;
+  liberadas: number;
+  aguas: number;
+  facturacion: number;
+}
+
+export interface RVTrasladosSummary {
+  all: RVTrasladosPeriodSummary;
+  byYear: Record<string, RVTrasladosPeriodSummary>;
+}
+
+export async function getRVTrasladosReportAction(): Promise<{
+  data?: RVCoordinatorPerformance[];
+  summary?: RVTrasladosSummary;
+  error?: string;
+}> {
   try {
     // 1. Fetch all headers for RV Traslados (ejecutado only)
     const { data: headers, error: hErr } = await supabase
@@ -176,7 +229,8 @@ export async function getRVTrasladosReportAction(): Promise<{ data?: RVCoordinat
       .ilike('events_master.status', '%ejecutado%')
 
     if (hErr) throw hErr;
-    if (!headers || headers.length === 0) return { data: [] };
+    const emptyPeriod = (): RVTrasladosPeriodSummary => ({ eventos: 0, vendidas: 0, liberadas: 0, aguas: 0, facturacion: 0 });
+    if (!headers || headers.length === 0) return { data: [], summary: { all: emptyPeriod(), byYear: {} } };
 
     const headerIds = headers.map(h => h.id);
     const eventIds = Array.from(new Set(headers.map(h => h.event_master_id)));
@@ -186,27 +240,47 @@ export async function getRVTrasladosReportAction(): Promise<{ data?: RVCoordinat
     const rvFactor = Number(client?.conversion_factor) || 1;
     const clientId = client?.id;
 
-    // 3. Fetch all bus assignments for these events
-    const { data: assignments } = await supabase
-      .from('event_bus_assignments')
-      .select('event_id, client_id, coordinator_id, coordinators(name)')
-      .in('event_id', eventIds)
-      .eq('client_id', clientId)
-      .order('id', { ascending: true }); // Important for matching by order
+    // 3. Fetch all bus assignments & units in safe batches
+    const [assignments, units] = await Promise.all([
+      fetchInBatches(
+        supabase,
+        'event_bus_assignments',
+        'event_id, client_id, coordinator_id, coordinators(name)',
+        'event_id',
+        eventIds,
+        (q) => q.eq('client_id', clientId).order('id', { ascending: true })
+      ),
+      fetchInBatches(
+        supabase,
+        'event_sales_units',
+        '*, coordinators(name)',
+        'header_id',
+        headerIds,
+        (q) => q.order('created_at', { ascending: true })
+      )
+    ]);
 
-    // 4. Fetch all units for these headers (joining coordinators)
-    const { data: units } = await supabase
-      .from('event_sales_units')
-      .select('*, coordinators(name)')
-      .in('header_id', headerIds)
-      .order('created_at', { ascending: true });
-
-    // 5. Group by coordinator at the UNIT level
+    // 5. Group by coordinator at the UNIT level + build executive summary (all + by year)
     const stats: Record<string, RVCoordinatorPerformance> = {};
+    const allEventIds = new Set<string>();
+    const yearEventIds: Record<string, Set<string>> = {};
+    const summaryAll = emptyPeriod();
+    const summaryByYear: Record<string, RVTrasladosPeriodSummary> = {};
 
     headers.forEach(h => {
       const hUnits = (units || []).filter(u => u.header_id === h.id);
-      
+      const em = h.events_master as any;
+      const year = String(em?.event_date || h.event_date || '').slice(0, 4) || 'S/D';
+      if (!summaryByYear[year]) summaryByYear[year] = emptyPeriod();
+      if (!yearEventIds[year]) yearEventIds[year] = new Set<string>();
+      if (h.event_master_id) {
+        allEventIds.add(h.event_master_id);
+        yearEventIds[year].add(h.event_master_id);
+      }
+      const headerBilling = Number(h.total_amount) || 0;
+      summaryAll.facturacion += headerBilling;
+      summaryByYear[year].facturacion += headerBilling;
+
       // Calculate Header-level targets using ORIGINAL projected PAX
       const headerTotalPaxOriginal = Number(h.pax_projected) || 0;
       const headerTotalUnitsSold = hUnits.reduce((acc, u) => acc + (Number(u.sold_qty) || 0), 0);
@@ -228,6 +302,15 @@ export async function getRVTrasladosReportAction(): Promise<{ data?: RVCoordinat
         }
 
         const sold = Number(u.sold_qty) || 0;
+        const liberated = Number(u.liberated_qty) || 0;
+        const water = Number(u.water_qty) || 0;
+
+        summaryAll.vendidas += sold;
+        summaryAll.liberadas += liberated;
+        summaryAll.aguas += water;
+        summaryByYear[year].vendidas += sold;
+        summaryByYear[year].liberadas += liberated;
+        summaryByYear[year].aguas += water;
         
         // Distribution proportional to buses count in the header based on ORIGINAL PAX
         const unitPax = hUnits.length > 0 ? headerTotalPaxOriginal / hUnits.length : 0;
@@ -239,6 +322,11 @@ export async function getRVTrasladosReportAction(): Promise<{ data?: RVCoordinat
         stats[coordName].total_unidades += sold;
         stats[coordName].total_pax_proyectado += unitPax;
       });
+    });
+
+    summaryAll.eventos = allEventIds.size;
+    Object.keys(summaryByYear).forEach(y => {
+      summaryByYear[y].eventos = yearEventIds[y]?.size || 0;
     });
 
     // 6. Count unique events per coordinator
@@ -263,7 +351,7 @@ export async function getRVTrasladosReportAction(): Promise<{ data?: RVCoordinat
     // Sort by total sales desc
     result.sort((a, b) => b.total_venta - a.total_venta);
 
-    return { data: result };
+    return { data: result, summary: { all: summaryAll, byYear: summaryByYear } };
   } catch (err: any) {
     console.error("Error in RV report action:", err);
     return { error: err.message || "Error al generar el informe de RV Traslados" };
@@ -378,19 +466,22 @@ export async function getFinancialReportsAction(): Promise<{ data?: FinancialRep
       }
     });
 
-    // 3. Fetch Units, Frozen Costs, and Commercial Rules IN PARALLEL
-    const [unitsRes, frozenRes, rulesRes, recetasRes, waterRes] = await Promise.all([
-      supabase
-        .from('event_sales_units')
-        .select(`
-          id, header_id, sold_qty, traditional, vegetarian, vegana, sin_tacc, water_qty, water,
-          recipe_trad_id, recipe_veg_id, recipe_vegan_id, recipe_sintacc_id
-        `)
-        .in('header_id', allHeaderIds),
-      supabase
-        .from('event_recipe_costs')
-        .select('*')
-        .in('event_id', eventIds),
+    // 3. Fetch Units, Frozen Costs, and Commercial Rules IN PARALLEL (batched to avoid URL overflow)
+    const [unitsData, frozenData, rulesRes, recetasRes, waterRes] = await Promise.all([
+      fetchInBatches(
+        supabase,
+        'event_sales_units',
+        `id, header_id, sold_qty, traditional, vegetarian, vegana, sin_tacc, water_qty, water, recipe_trad_id, recipe_veg_id, recipe_vegan_id, recipe_sintacc_id`,
+        'header_id',
+        allHeaderIds
+      ),
+      fetchInBatches(
+        supabase,
+        'event_recipe_costs',
+        '*',
+        'event_id',
+        eventIds
+      ),
       supabase
         .from('commercial_rules')
         .select('*'),
@@ -413,8 +504,6 @@ export async function getFinancialReportsAction(): Promise<{ data?: FinancialRep
         .eq('id', '2e452d5b-9d90-47a7-ae2e-134cc55ef7bd')
         .single()
     ]);
-
-    if (unitsRes.error) throw unitsRes.error;
 
     // Helper to get latest cost from history
     const getLatestCost = (hist: any[]) => {
@@ -445,7 +534,7 @@ export async function getFinancialReportsAction(): Promise<{ data?: FinancialRep
 
     // 3. INDEXING (MAPS) FOR O(1) ACCESS
     const unitsByHeader: Record<string, any[]> = {};
-    unitsRes.data?.forEach(u => {
+    unitsData.forEach(u => {
       if (!unitsByHeader[u.header_id]) unitsByHeader[u.header_id] = [];
       unitsByHeader[u.header_id].push(u);
     });
@@ -453,7 +542,7 @@ export async function getFinancialReportsAction(): Promise<{ data?: FinancialRep
     const costMap: Record<string, Record<string, number>> = {};
     const waterCostMap: Record<string, number> = {};
 
-    frozenRes.data?.forEach(fc => {
+    frozenData.forEach(fc => {
       if (!costMap[fc.event_id]) costMap[fc.event_id] = {};
       if (fc.recipe_id) {
         costMap[fc.event_id][fc.recipe_id] = Number(fc.cost_gross) || 0;
@@ -756,17 +845,23 @@ export async function getSatisfactionReportsAction(): Promise<{ data?: Satisfact
 
     const eventMasterIds = Array.from(new Set(entries.map(e => e.event_master_id)));
 
-    // Fetch headers
-    const { data: headers } = await supabase
-      .from('event_sales_headers')
-      .select('id, event_master_id, company_name, company')
-      .in('event_master_id', eventMasterIds);
+    // Fetch headers & units in safe batches
+    const headers = await fetchInBatches(
+      supabase,
+      'event_sales_headers',
+      'id, event_master_id, company_name, company',
+      'event_master_id',
+      eventMasterIds
+    );
 
-    const headerIds = headers?.map(h => h.id) || [];
-    const { data: units } = await supabase
-      .from('event_sales_units')
-      .select('header_id, sold_qty')
-      .in('header_id', headerIds);
+    const headerIds = headers.map(h => h.id);
+    const units = await fetchInBatches(
+      supabase,
+      'event_sales_units',
+      'header_id, sold_qty',
+      'header_id',
+      headerIds
+    );
 
     const salesMap: Record<string, number> = {};
     if (headers && units) {
@@ -953,22 +1048,23 @@ export async function getEventSalesSummaryAction(): Promise<{ data?: EventSalesS
 
     const eventIds = events.map(e => e.id);
 
-    // 2. Fetch sales headers for these events
-    const { data: headers, error: hErr } = await supabase
-      .from('event_sales_headers')
-      .select('id, event_master_id, company_name, company')
-      .in('event_master_id', eventIds);
+    // 2. Fetch sales headers & units in safe batches
+    const headers = await fetchInBatches(
+      supabase,
+      'event_sales_headers',
+      'id, event_master_id, company_name, company',
+      'event_master_id',
+      eventIds
+    );
 
-    if (hErr) throw hErr;
-
-    // 3. Fetch sales units
-    const headerIds = headers?.map(h => h.id) || [];
-    const { data: units, error: uErr } = await supabase
-      .from('event_sales_units')
-      .select('header_id, sold_qty')
-      .in('header_id', headerIds);
-
-    if (uErr) throw uErr;
+    const headerIds = headers.map(h => h.id);
+    const units = await fetchInBatches(
+      supabase,
+      'event_sales_units',
+      'header_id, sold_qty',
+      'header_id',
+      headerIds
+    );
 
     // 4. Map and group units
     const salesMap: Record<string, Record<string, number>> = {}; // event_id -> company_name -> sold_qty
@@ -1053,13 +1149,14 @@ export async function getRVTrasladosShowsComparisonAction(selectedEventMasterIds
 
     const headerIds = headers.map(h => h.id)
 
-    // Fetch all units for these headers
-    const { data: units, error: uErr } = await supabaseClient
-      .from('event_sales_units')
-      .select('header_id, sold_qty, coordinators(name)')
-      .in('header_id', headerIds)
-
-    if (uErr) throw uErr
+    // Fetch all units for these headers in safe batches
+    const units = await fetchInBatches(
+      supabaseClient,
+      'event_sales_units',
+      'header_id, sold_qty, coordinators(name)',
+      'header_id',
+      headerIds
+    )
 
     // Calculate total billing, units, and projected pax for ALL events grouped by coordinator
     const coordinatorHistoricalStats: Record<string, { units: number, pax: number, sales: number }> = {}

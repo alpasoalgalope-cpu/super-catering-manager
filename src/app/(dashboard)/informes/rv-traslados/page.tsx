@@ -1,75 +1,52 @@
 "use client"
 
-import React, { useState, useEffect, useCallback } from "react"
-import { getRVTrasladosReportAction, getRVTrasladosShowsComparisonAction, RVCoordinatorPerformance } from "@/app/actions/reports"
-import { Users, TrendingUp, DollarSign, Package, Calendar, Loader2, ArrowLeft, Trophy, Zap, Search, Check } from "lucide-react"
+import React, { useState, useEffect, useCallback, useMemo } from "react"
+import { getRVTrasladosReportAction, RVCoordinatorPerformance, RVTrasladosSummary } from "@/app/actions/reports"
+import CommissionLiquidator from "@/components/informes/CommissionLiquidator"
+import { Users, TrendingUp, DollarSign, Calendar, Loader2, ArrowLeft, Trophy, Zap, Gift, Droplets, Package } from "lucide-react"
 import Link from "next/link"
-
-interface ShowItem {
-  id: string
-  name: string
-  date: string
-}
-
-interface ComparisonRow {
-  coordinador: string
-  venta_seleccionada: number
-  conv_seleccionada: number
-  conv_historica: number
-  diferencia: number
-}
 
 export default function RVTrasladosReport() {
   const [data, setData] = useState<RVCoordinatorPerformance[]>([])
+  const [summary, setSummary] = useState<RVTrasladosSummary | null>(null)
+  const [selectedYear, setSelectedYear] = useState<string>("all")
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  // Comparative states
-  const [shows, setShows] = useState<ShowItem[]>([])
-  const [selectedShows, setSelectedShows] = useState<string[]>([])
-  const [comparisonList, setComparisonList] = useState<ComparisonRow[]>([])
-  const [selectedRevenue, setSelectedRevenue] = useState(0)
-  const [showSearch, setShowSearch] = useState("")
-  const [loadingComparison, setLoadingComparison] = useState(false)
-
   const loadBaseReport = useCallback(async () => {
     setLoading(true)
+    setError(null)
     const res = await getRVTrasladosReportAction()
-    if (res.error) setError(res.error)
-    else if (res.data) setData(res.data)
+    if (res.error) {
+      const isHtmlTimeout = /<!doctype html|<html|522|524|connection timed out/i.test(res.error)
+      setError(
+        isHtmlTimeout
+          ? "Supabase tardó demasiado en responder (Error temporal 522 de Cloudflare). Tocá Reintentar."
+          : res.error
+      )
+    } else {
+      if (res.data) setData(res.data)
+      if (res.summary) setSummary(res.summary)
+    }
     setLoading(false)
   }, [])
 
-  const loadShows = useCallback(async () => {
-    const res = await getRVTrasladosShowsComparisonAction([])
-    if (res.success && res.shows) {
-      setShows(res.shows)
-    }
-  }, [])
+  const availableYears = useMemo(() => {
+    if (!summary?.byYear) return []
+    return Object.keys(summary.byYear)
+      .filter((y) => /^\d{4}$/.test(y))
+      .sort((a, b) => b.localeCompare(a))
+  }, [summary])
 
-  const loadComparison = useCallback(async () => {
-    if (selectedShows.length === 0) {
-      setComparisonList([])
-      setSelectedRevenue(0)
-      return
-    }
-    setLoadingComparison(true)
-    const res = await getRVTrasladosShowsComparisonAction(selectedShows)
-    if (res.success && res.comparison) {
-      setComparisonList(res.comparison)
-      setSelectedRevenue(res.grandTotalSalesSelected || 0)
-    }
-    setLoadingComparison(false)
-  }, [selectedShows])
+  const activePeriod = useMemo(() => {
+    if (!summary) return null
+    if (selectedYear === "all") return summary.all
+    return summary.byYear[selectedYear] || summary.all
+  }, [summary, selectedYear])
 
   useEffect(() => {
     loadBaseReport()
-    loadShows()
-  }, [loadBaseReport, loadShows])
-
-  useEffect(() => {
-    loadComparison()
-  }, [loadComparison])
+  }, [loadBaseReport])
 
   const formatCurrency = (amount: number) => {
     return new Intl.NumberFormat('es-AR', { style: 'currency', currency: 'ARS', maximumFractionDigits: 0 }).format(amount)
@@ -99,7 +76,109 @@ export default function RVTrasladosReport() {
         </div>
       </div>
 
-      {error && <div className="p-6 bg-rose-50 border border-rose-100 text-rose-600 rounded-3xl font-bold">{error}</div>}
+      {error && (
+        <div className="p-5 bg-rose-50 border border-rose-200 text-rose-700 rounded-3xl font-bold text-sm flex flex-wrap items-center justify-between gap-4">
+          <span>{error}</span>
+          <button
+            onClick={loadBaseReport}
+            className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-black uppercase tracking-wider transition cursor-pointer"
+          >
+            Reintentar
+          </button>
+        </div>
+      )}
+
+      {/* Resumen Ejecutivo RV Traslados: Vendidas, Liberadas y Aguas Repartidas */}
+      {activePeriod && (
+        <div className="bg-white rounded-[2.5rem] border border-slate-200 shadow-sm p-6 sm:p-7 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-[10px] font-black text-indigo-600 uppercase tracking-widest">Resumen Operativo para Cliente</p>
+              <h2 className="text-xl font-black text-slate-900 uppercase italic tracking-tight">
+                Viandas Vendidas, Liberadas y Aguas Entregadas
+              </h2>
+            </div>
+            <div className="inline-flex bg-slate-100 p-1 rounded-xl gap-1">
+              <button
+                type="button"
+                onClick={() => setSelectedYear("all")}
+                className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider transition cursor-pointer ${
+                  selectedYear === "all" ? "bg-indigo-600 text-white shadow-sm" : "text-slate-500 hover:text-slate-800"
+                }`}
+              >
+                Histórico
+              </button>
+              {availableYears.map((y) => (
+                <button
+                  key={y}
+                  type="button"
+                  onClick={() => setSelectedYear(y)}
+                  className={`px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider transition cursor-pointer ${
+                    selectedYear === y ? "bg-indigo-600 text-white shadow-sm" : "text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  {y}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+            <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-4">
+              <div className="flex items-center justify-between text-slate-400 mb-1">
+                <span className="text-[9px] font-black uppercase tracking-widest">Shows</span>
+                <Calendar size={14} />
+              </div>
+              <p className="text-2xl sm:text-3xl font-black text-slate-900">{activePeriod.eventos}</p>
+              <p className="text-[10px] font-semibold text-slate-400 mt-0.5">Ejecutados</p>
+            </div>
+
+            <div className="bg-indigo-50/60 border border-indigo-100 rounded-2xl p-4">
+              <div className="flex items-center justify-between text-indigo-500 mb-1">
+                <span className="text-[9px] font-black uppercase tracking-widest">Vendidas</span>
+                <Package size={14} />
+              </div>
+              <p className="text-2xl sm:text-3xl font-black text-indigo-900">{activePeriod.vendidas.toLocaleString('es-AR')}</p>
+              <p className="text-[10px] font-semibold text-indigo-600/80 mt-0.5">
+                Total viaje: {(activePeriod.vendidas + activePeriod.liberadas).toLocaleString('es-AR')} u.
+              </p>
+            </div>
+
+            <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-4">
+              <div className="flex items-center justify-between text-amber-600 mb-1">
+                <span className="text-[9px] font-black uppercase tracking-widest">Liberadas</span>
+                <Gift size={14} />
+              </div>
+              <p className="text-2xl sm:text-3xl font-black text-amber-700">{activePeriod.liberadas.toLocaleString('es-AR')}</p>
+              <p className="text-[10px] font-bold text-amber-700/80 mt-0.5">
+                Tripulación ({activePeriod.vendidas + activePeriod.liberadas > 0
+                  ? ((activePeriod.liberadas / (activePeriod.vendidas + activePeriod.liberadas)) * 100).toFixed(1)
+                  : "0.0"}%)
+              </p>
+            </div>
+
+            <div className="bg-sky-50/80 border border-sky-200 rounded-2xl p-4">
+              <div className="flex items-center justify-between text-sky-600 mb-1">
+                <span className="text-[9px] font-black uppercase tracking-widest">Aguas</span>
+                <Droplets size={14} />
+              </div>
+              <p className="text-2xl sm:text-3xl font-black text-sky-700">{activePeriod.aguas.toLocaleString('es-AR')}</p>
+              <p className="text-[10px] font-bold text-sky-700/80 mt-0.5">Botellas repartidas</p>
+            </div>
+
+            <div className="col-span-2 lg:col-span-1 bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4">
+              <div className="flex items-center justify-between text-emerald-600 mb-1">
+                <span className="text-[9px] font-black uppercase tracking-widest">Facturación</span>
+                <DollarSign size={14} />
+              </div>
+              <p className="text-xl sm:text-2xl font-black text-emerald-700 truncate">{formatCurrency(activePeriod.facturacion)}</p>
+              <p className="text-[10px] font-bold text-emerald-700/80 mt-0.5">
+                {selectedYear === "all" ? "Acumulado total" : `Año ${selectedYear}`}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Podium / Dual Top Performers */}
       {data.length > 0 && (() => {
@@ -177,166 +256,8 @@ export default function RVTrasladosReport() {
         );
       })()}
 
-      {/* Shows Comparative Section */}
-      <div className="bg-white rounded-[3rem] p-8 border border-slate-200 shadow-sm space-y-6">
-        <div>
-          <h2 className="text-2xl font-black text-slate-800 tracking-tight uppercase italic flex items-center gap-2">
-            <Users className="text-indigo-600" size={24} /> Comparador de Desempeño por Show
-          </h2>
-          <p className="text-slate-500 font-medium text-sm">
-            Selecciona uno o más recitales para analizar qué coordinadores viajaron, su porcentaje de facturación en esos shows y cómo se compara con su promedio histórico.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-          {/* Left Column: Shows list checklist */}
-          <div className="lg:col-span-1 bg-slate-50 rounded-[2rem] p-6 border border-slate-200 flex flex-col h-[400px]">
-            <div className="flex items-center justify-between mb-4">
-              <span className="text-xs font-black text-slate-400 uppercase tracking-widest">Listado de Shows</span>
-              <div className="flex gap-2">
-                <button 
-                  onClick={() => setSelectedShows(shows.map(s => s.id))}
-                  className="text-[10px] font-black text-indigo-600 hover:underline uppercase"
-                >
-                  Todos
-                </button>
-                <span className="text-slate-300 text-xs">|</span>
-                <button 
-                  onClick={() => setSelectedShows([])}
-                  className="text-[10px] font-black text-slate-400 hover:underline uppercase"
-                >
-                  Limpiar
-                </button>
-              </div>
-            </div>
-
-            <div className="relative mb-3">
-              <input
-                type="text"
-                placeholder="Buscar show..."
-                value={showSearch}
-                onChange={e => setShowSearch(e.target.value)}
-                className="w-full pl-8 pr-4 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:border-indigo-400 transition"
-              />
-              <Search className="absolute left-2.5 top-2.5 text-slate-400" size={12} />
-            </div>
-
-            <div className="flex-1 overflow-y-auto space-y-2 pr-1 scrollbar-thin">
-              {shows
-                .filter(s => s.name.toLowerCase().includes(showSearch.toLowerCase()))
-                .map(s => {
-                  const isChecked = selectedShows.includes(s.id)
-                  return (
-                    <label 
-                      key={s.id} 
-                      className={`flex items-start gap-3 p-3 rounded-xl border text-xs font-bold cursor-pointer select-none transition-all ${
-                        isChecked 
-                          ? "bg-indigo-50 border-indigo-100 text-indigo-900 shadow-sm" 
-                          : "bg-white border-slate-200 text-slate-600 hover:bg-slate-100/50"
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        onChange={() => {
-                          setSelectedShows(prev => 
-                            prev.includes(s.id) 
-                              ? prev.filter(id => id !== s.id) 
-                              : [...prev, s.id]
-                          )
-                        }}
-                        className="sr-only"
-                      />
-                      <div className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center transition ${
-                        isChecked ? "bg-indigo-600 border-indigo-600 text-white" : "border-slate-300 bg-white"
-                      }`}>
-                        {isChecked && <Check size={10} strokeWidth={4} />}
-                      </div>
-                      <div className="flex-1">
-                        <p className="font-bold leading-tight">{s.name}</p>
-                        <p className="text-[10px] font-bold text-slate-400 leading-none mt-1">{s.date}</p>
-                      </div>
-                    </label>
-                  )
-                })}
-              {shows.length === 0 && (
-                <p className="text-slate-400 text-center py-10 text-xs font-bold">No hay shows registrados</p>
-              )}
-            </div>
-          </div>
-
-          {/* Right Column: Comparative table */}
-          <div className="lg:col-span-2 flex flex-col justify-between">
-            {selectedShows.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-20 text-slate-400 border-2 border-dashed border-slate-200 rounded-[2.5rem] bg-slate-50 flex-1">
-                <Users size={32} className="text-slate-300 mb-2" />
-                <p className="font-black uppercase tracking-widest text-xs">Ningún show seleccionado</p>
-                <p className="text-[10px] text-slate-400 mt-1">Selecciona uno o más recitales de la lista izquierda para iniciar la comparación.</p>
-              </div>
-            ) : loadingComparison ? (
-              <div className="flex flex-col items-center justify-center py-20 text-slate-400 flex-1">
-                <Loader2 className="animate-spin text-indigo-600 mb-2" size={32} />
-                <p className="text-xs font-bold uppercase tracking-wider">Calculando comparativa de ventas...</p>
-              </div>
-            ) : (
-              <div className="border border-slate-200 rounded-[2rem] overflow-hidden flex-1 flex flex-col justify-between">
-                {comparisonList.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center py-16 text-slate-400 p-6 text-center">
-                    <Users size={36} className="text-slate-300 mb-3" />
-                    <p className="font-black uppercase tracking-widest text-xs text-slate-600">Sin desglose por coordinador individual</p>
-                    <p className="text-[11px] text-slate-400 mt-1 max-w-sm">Los shows seleccionados tienen una facturación registrada pero no cuentan con coordinadores asignados en sus unidades.</p>
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200">
-                          <th className="py-4 px-5 font-black uppercase text-slate-400 tracking-wider">Coordinador</th>
-                          <th className="py-4 px-5 font-black uppercase text-slate-400 tracking-wider text-right">Venta en Shows</th>
-                          <th className="py-4 px-5 font-black uppercase text-slate-400 tracking-wider text-center">Conv. Shows</th>
-                          <th className="py-4 px-5 font-black uppercase text-slate-400 tracking-wider text-center">Conv. Histórica</th>
-                          <th className="py-4 px-5 font-black uppercase text-slate-400 tracking-wider text-center">Desviación</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {comparisonList.map((c, idx) => {
-                          const isPositive = c.diferencia > 0
-                          const isZero = c.diferencia === 0
-                          return (
-                            <tr key={idx} className="hover:bg-slate-50/50 transition">
-                              <td className="py-3.5 px-5 font-bold text-slate-800">{c.coordinador}</td>
-                              <td className="py-3.5 px-5 text-right font-black text-slate-700">
-                                {formatCurrency(c.venta_seleccionada)}
-                              </td>
-                              <td className="py-3.5 px-5 text-center font-black text-indigo-600">
-                                {c.conv_seleccionada.toFixed(1)}%
-                              </td>
-                              <td className="py-3.5 px-5 text-center font-black text-slate-500">
-                                {c.conv_historica.toFixed(1)}%
-                              </td>
-                              <td className={`py-3.5 px-5 text-center font-black ${
-                                isZero ? "text-slate-400" : isPositive ? "text-emerald-600" : "text-rose-500"
-                              }`}>
-                                {isZero ? "0.0%" : (isPositive ? "+" : "") + c.diferencia.toFixed(1) + "%"}
-                              </td>
-                            </tr>
-                          )
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {/* Footer comparison summary */}
-                <div className="p-5 bg-slate-50 border-t border-slate-200 flex justify-between items-center text-xs font-bold text-slate-500 rounded-b-[2rem]">
-                  <span>Total Facturación en Seleccionados:</span>
-                  <span className="text-sm font-black text-slate-900">{formatCurrency(selectedRevenue)}</span>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+      {/* Liquidador de Comisiones */}
+      <CommissionLiquidator />
 
       {/* Grid Stats */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">

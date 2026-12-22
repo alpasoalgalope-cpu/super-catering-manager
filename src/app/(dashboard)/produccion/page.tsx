@@ -8,6 +8,7 @@ import {
   Truck, Package, Copy, MessageSquare
 } from "lucide-react"
 import ReceivePOModal from "@/components/inventory/ReceivePOModal"
+import { IS_FAZON_MODE } from "@/lib/business-mode"
 
 export default function ProduccionPage() {
   const [eventos, setEventos] = useState<any[]>([])
@@ -215,15 +216,21 @@ export default function ProduccionPage() {
         // 2. Fetch all units linked to those headers
         let units: any[] = []
         if (headerIds.length > 0) {
-          const { data: uData, error: uErr } = await supabase
+          let uRes = await supabase
             .from("event_sales_units")
-            .select("traditional, vegetarian, vegana, sin_tacc, water_qty, water, special_breakdown, sold_qty, liberated_qty, unit_name, header_id, recipe_trad_id, recipe_veg_id, recipe_vegan_id, recipe_sintacc_id")
+            .select("traditional, vegetarian, vegana, sin_tacc, water_qty, water, special_breakdown, extras_breakdown, sold_qty, liberated_qty, unit_name, header_id, recipe_trad_id, recipe_veg_id, recipe_vegan_id, recipe_sintacc_id")
             .in("header_id", headerIds)
-          if (uErr) throw uErr
-          units = uData || []
+          if (uRes.error && uRes.error.message?.includes("extras_breakdown")) {
+            uRes = await supabase
+              .from("event_sales_units")
+              .select("traditional, vegetarian, vegana, sin_tacc, water_qty, water, special_breakdown, sold_qty, liberated_qty, unit_name, header_id, recipe_trad_id, recipe_veg_id, recipe_vegan_id, recipe_sintacc_id")
+              .in("header_id", headerIds) as any
+          }
+          if (uRes.error) throw uRes.error
+          units = uRes.data || []
         }
 
-        // 3. Find any pending Online Orders for informational purposes only
+        // 3. Find any pending Online Orders for informational purposes & unconsolidated extras
         const { data: storeEvents } = await supabase
           .from("online_store_events")
           .select("id, title, slug, event_master_id")
@@ -239,6 +246,51 @@ export default function ProduccionPage() {
             .in("store_event_id", storeIds)
           pendingOnlineOrders = oOrders || []
         }
+
+        // Helper to consolidate Extras / Postres / Chipá without double-counting
+        const extrasMap: Record<string, { name: string; category: string; qty: number }> = {}
+        const addExtraToMap = (name: string, category: string, qty: number) => {
+          if (!name || qty <= 0) return
+          const key = name.trim().toLowerCase()
+          if (!extrasMap[key]) {
+            extrasMap[key] = { name: name.trim(), category: category || "Extras", qty: 0 }
+          }
+          extrasMap[key].qty += qty
+        }
+
+        const headerCompaniesNorm = new Set(
+          currentHeaders
+            .map((h: any) => (h.company_name || h.company || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim())
+            .filter(Boolean)
+        )
+
+        // From event_sales_units.extras_breakdown
+        units.forEach((u: any) => {
+          if (!u.extras_breakdown) return
+          try {
+            const arr = typeof u.extras_breakdown === "string" ? JSON.parse(u.extras_breakdown) : u.extras_breakdown
+            if (Array.isArray(arr)) {
+              arr.forEach((ex: any) => addExtraToMap(ex?.name, ex?.category || "Extras", Number(ex?.qty) || 0))
+            }
+          } catch {}
+        })
+
+        // From online_orders.items_breakdown ONLY for stores whose company is NOT already loaded in event_sales_headers
+        pendingOnlineOrders.forEach((o: any) => {
+          const storeTitle = (o.online_store_events?.title || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+          const alreadyLoaded = Array.from(headerCompaniesNorm).some((comp) => storeTitle.includes(comp))
+          if (alreadyLoaded) return
+          if (Array.isArray(o.items_breakdown)) {
+            o.items_breakdown.forEach((it: any) => {
+              if (!it?.legacy_slot) {
+                addExtraToMap(it?.name, it?.category || "Extras", Number(it?.qty) || 0)
+              }
+            })
+          }
+        })
+
+        const extrasList = Object.values(extrasMap).sort((a, b) => b.qty - a.qty)
+        const totalExtrasQty = extrasList.reduce((s, e) => s + e.qty, 0)
 
         if (currentHeaders.length === 0) {
           setConsolidado({ 
@@ -261,6 +313,8 @@ export default function ProduccionPage() {
               vegan_ciabatta: [], vegan_pebete: [],
               sin_tacc: []
             }, 
+            extras: extrasList,
+            totalExtrasQty,
             companies: [], 
             headerCount: 0, 
             headers: [], 
@@ -444,6 +498,8 @@ export default function ProduccionPage() {
           liberated,
           items,
           specials: specialsMap,
+          extras: extrasList,
+          totalExtrasQty,
           companies: [],
           headerCount: currentHeaders.length,
           headers: currentHeaders,
@@ -532,6 +588,14 @@ export default function ProduccionPage() {
     lines.push(`───────────────────`)
     lines.push(`💧 *AGUAS MINERALES: ${water} un.*`)
 
+    if (Array.isArray(consolidado.extras) && consolidado.extras.length > 0) {
+      lines.push(``)
+      lines.push(`🍰 *EXTRAS / POSTRES / CHIPÁ — BULTO APARTE (Envueltos individuales): ${consolidado.totalExtrasQty || 0} un.*`)
+      consolidado.extras.forEach((ex: any) => {
+        lines.push(`• *${ex.qty} un.* ${ex.name} (${ex.category || 'Extras'})`)
+      })
+    }
+
     if (specialsLines.length > 0) {
       lines.push(``)
       lines.push(`⚠️ *Pedidos Especiales:*`)
@@ -563,6 +627,10 @@ export default function ProduccionPage() {
     text += `*Detalle de Carga:* Desglose simplificado para el envío del Artista: ${artists}.\n`
     text += `- Total Comida: ${totalFood} sándwiches (Tradicional: ${trad}, Vegetariana: ${veg}, Vegana: ${vegan}, Sin TACC: ${st})\n`
     text += `- Aguas: ${water} unidades`
+    if (Array.isArray(consolidado.extras) && consolidado.extras.length > 0) {
+      const extrasInline = consolidado.extras.map((ex: any) => `${ex.qty}x ${ex.name}`).join(', ')
+      text += `\n- Bulto Aparte (Extras/Postres): ${consolidado.totalExtrasQty || 0} un. (${extrasInline})`
+    }
 
     navigator.clipboard.writeText(text)
     alert("Copiado al portapapeles para WhatsApp (Fletero)")
@@ -716,7 +784,7 @@ export default function ProduccionPage() {
       <div className="grid lg:grid-cols-3 gap-6 md:gap-8 items-start">
         
         {/* COLUMNA 1 y 2: PLAN DE COCINA CONSOLIDADO */}
-        <div className="lg:col-span-2 space-y-6 md:space-y-10">
+        <div className={`${IS_FAZON_MODE ? 'lg:col-span-3' : 'lg:col-span-2'} space-y-6 md:space-y-10`}>
           
           {/* CONTROL PANEL */}
           <div className="bg-white rounded-3xl md:rounded-[2.5rem] p-5 sm:p-8 shadow-xs border border-slate-100 print:hidden">
@@ -726,7 +794,9 @@ export default function ProduccionPage() {
                   <ChefHat size={18} />
                   <span className="text-[10px] font-black uppercase tracking-widest">Centro de Producción</span>
                 </div>
-                <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tighter">Plan de Cocina Consolidado</h1>
+                <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tighter">
+                {IS_FAZON_MODE ? "Consolidado de Pedido — Graciela" : "Plan de Cocina Consolidado"}
+              </h1>
                 <p className="text-xs sm:text-sm text-slate-400 mt-0.5">Agrupado por Evento — suma de TODAS las empresas</p>
               </div>
               <div className="flex flex-col sm:flex-row flex-wrap gap-3 w-full md:w-auto items-stretch sm:items-center">
@@ -898,6 +968,44 @@ export default function ProduccionPage() {
                     <span className="text-xs font-black uppercase tracking-wider text-slate-400 block -mt-1">sándwiches en total</span>
                   </div>
                 </div>
+
+                {/* Extras / Postres / Chipá — Bulto aparte */}
+                {Array.isArray(consolidado.extras) && consolidado.extras.length > 0 && (
+                  <div className="col-span-1 sm:col-span-2 lg:col-span-4 bg-amber-50/90 border-2 border-amber-400 rounded-3xl p-6 sm:p-7 space-y-4 shadow-md">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-amber-200 pb-3">
+                      <div>
+                        <span className="text-[10px] font-black uppercase tracking-widest text-amber-700 bg-amber-200/70 px-2.5 py-0.5 rounded-full">
+                          🍰 Bulto Aparte • Envueltos Individuales
+                        </span>
+                        <h3 className="text-lg sm:text-xl font-black uppercase tracking-tight text-amber-950 mt-1">
+                          Extras / Postres / Chipá
+                        </h3>
+                      </div>
+                      <span className="text-2xl sm:text-3xl font-black text-amber-700 tabular-nums">
+                        {consolidado.totalExtrasQty || 0} un.
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {consolidado.extras.map((ex: any) => (
+                        <div
+                          key={ex.name}
+                          className="bg-white border border-amber-200 rounded-2xl p-4 flex items-center justify-between shadow-2xs"
+                        >
+                          <div>
+                            <div className="text-sm font-black text-slate-900">{ex.name}</div>
+                            <div className="text-[10px] font-bold uppercase text-amber-700">
+                              {ex.category || 'Extras'} • Envuelto individual
+                            </div>
+                          </div>
+                          <span className="text-3xl font-black text-amber-700 tabular-nums">
+                            {ex.qty}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="text-center p-6 sm:p-10 border-t-2 border-dashed border-slate-200">
@@ -916,7 +1024,8 @@ export default function ProduccionPage() {
             </div>
           )}
         </div>
-        {/* COLUMNA 3: MERCADERÍA A RECIBIR (1/3 de ancho) - Solo visible en pantalla (print:hidden) */}
+        {/* COLUMNA 3: MERCADERÍA A RECIBIR (oculta en Modo Fazón) */}
+        {!IS_FAZON_MODE && (
         <div className="lg:col-span-1 bg-white rounded-[2.5rem] border border-slate-200 p-6 md:p-8 shadow-xl shadow-slate-200/50 print:hidden">
           <div className="mb-6 flex justify-between items-start">
             <div>
@@ -1044,6 +1153,7 @@ export default function ProduccionPage() {
              <div className="absolute left-0 right-2 bottom-0 h-16 bg-gradient-to-t from-white to-transparent pointer-events-none opacity-90" />
           </div>
         </div>
+        )}
 
       </div>
       {receivingPoId && (

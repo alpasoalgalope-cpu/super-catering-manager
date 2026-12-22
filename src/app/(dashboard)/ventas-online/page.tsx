@@ -1,4 +1,4 @@
-import { supabase } from '@/lib/supabase'
+import { createClient } from '@/lib/supabase/server'
 import OnlineSalesDashboard from '@/components/online-sales/OnlineSalesDashboard'
 import { autoSyncStoresForConfirmedEventsAction } from '@/app/actions/online-sales'
 
@@ -8,9 +8,17 @@ export default async function VentasOnlinePage() {
   // Auto-sync stores for any confirmed events from today onwards
   await autoSyncStoresForConfirmedEventsAction()
 
+  const supabase = await createClient()
   const today = new Date().toISOString().split('T')[0]
 
-  const [{ data: stores }, { data: upcomingEvents }, { data: allEvents }, { data: orders }, { data: rules }] = await Promise.all([
+  const [
+    { data: stores },
+    { data: upcomingEvents },
+    { data: allEvents },
+    { data: orders },
+    { data: rules },
+    catalogRes,
+  ] = await Promise.all([
     supabase
       .from('online_store_events')
       .select('*, events_master(id, event_date, show_name, status, venues(name))')
@@ -33,28 +41,26 @@ export default async function VentasOnlinePage() {
       .limit(2500),
     supabase
       .from('commercial_rules')
+      .select('*'),
+    supabase
+      .from('store_catalog_products')
       .select('*')
+      .order('sort_order', { ascending: true })
+      .order('name', { ascending: true }),
   ])
 
   // Prefer upcoming events; fallback to all events if none upcoming
   const finalEvents = (upcomingEvents && upcomingEvents.length > 0) ? upcomingEvents : (allEvents || [])
+  const catalogProducts = catalogRes?.error ? [] : (catalogRes?.data || [])
 
   return (
-    <div className="p-6 max-w-[1600px] mx-auto space-y-8">
-      <div>
-        <h1 className="text-3xl font-black italic uppercase tracking-tight text-slate-900">
-          Ventas Online
-        </h1>
-        <p className="text-slate-500 mt-2">
-          Gestión de tiendas, pedidos y clientes
-        </p>
-      </div>
-
-      <OnlineSalesDashboard 
-        initialStores={stores || []} 
-        initialOrders={orders || []} 
-        initialEvents={finalEvents} 
+    <div className="max-w-[1600px] mx-auto">
+      <OnlineSalesDashboard
+        initialStores={stores || []}
+        initialOrders={orders || []}
+        initialEvents={finalEvents}
         rules={rules || []}
+        initialCatalogProducts={catalogProducts}
       />
     </div>
   )

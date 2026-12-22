@@ -45,6 +45,7 @@ import {
 } from "@/app/actions/tesoreria"
 import { createCashMovement } from "@/app/actions/finances"
 import { updateIVAPayment } from "@/app/actions/iva"
+import { IS_FAZON_MODE } from "@/lib/business-mode"
 
 interface ConceptItem {
   id: string
@@ -54,6 +55,7 @@ interface ConceptItem {
 
 export default function TreasuryPage() {
   const [activeTab, setActiveTab] = useState<'kpis' | 'calendar' | 'payable' | 'receivable' | 'services' | 'taxes' | 'petty'>('kpis')
+  const [showHistoricalTabs, setShowHistoricalTabs] = useState(!IS_FAZON_MODE)
   const [currentPeriod, setCurrentPeriod] = useState<string>("")
   const [summary, setSummary] = useState<TreasurySummary | null>(null)
   const [calendarEvents, setCalendarEvents] = useState<CalendarEvent[]>([])
@@ -1644,28 +1646,52 @@ export default function TreasuryPage() {
       </div>
 
       {/* Tabs Selector */}
-      <div className="bg-slate-100 p-1.5 rounded-2xl sm:rounded-3xl flex items-center overflow-x-auto scrollbar-none flex-nowrap gap-1">
-        {[
-          { id: 'kpis', label: 'Resumen' },
-          { id: 'calendar', label: 'Calendario Financiero' },
-          { id: 'payable', label: 'Cuentas a Pagar (OC)' },
-          { id: 'receivable', label: 'Cuentas a Cobrar (Ventas)' },
-          { id: 'services', label: 'Servicios' },
-          { id: 'taxes', label: 'Liquidación de Impuestos' },
-          { id: 'petty', label: 'Caja Chica' }
-        ].map((tab) => (
-          <button
-            key={tab.id}
-            onClick={() => setActiveTab(tab.id as any)}
-            className={`shrink-0 whitespace-nowrap px-4 sm:px-3 sm:flex-1 py-3 rounded-xl sm:rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all ${
-              activeTab === tab.id 
-                ? 'bg-white text-indigo-600 shadow-md font-bold scale-102' 
-                : 'text-slate-500 hover:text-slate-700 hover:bg-white/40'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
+      <div className="space-y-2">
+        <div className="bg-slate-100 p-1.5 rounded-2xl sm:rounded-3xl flex items-center overflow-x-auto scrollbar-none flex-nowrap gap-1">
+          {[
+            { id: 'kpis', label: 'Resumen', fazon: true },
+            { id: 'calendar', label: 'Calendario Financiero', fazon: true },
+            { id: 'payable', label: 'Cuentas a Pagar (OC)', fazon: false },
+            { id: 'receivable', label: 'Cuentas a Cobrar (Ventas)', fazon: true },
+            { id: 'services', label: 'Servicios', fazon: false },
+            { id: 'taxes', label: 'Liquidación de Impuestos', fazon: false },
+            { id: 'petty', label: 'Caja Chica', fazon: true }
+          ]
+            .filter((tab) => showHistoricalTabs || tab.fazon)
+            .map((tab) => (
+            <button
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id as any)}
+              className={`shrink-0 whitespace-nowrap px-4 sm:px-3 sm:flex-1 py-3 rounded-xl sm:rounded-2xl text-[10px] font-black uppercase tracking-widest transition-all cursor-pointer ${
+                activeTab === tab.id 
+                  ? 'bg-white text-indigo-600 shadow-md font-bold scale-102' 
+                  : 'text-slate-500 hover:text-slate-700 hover:bg-white/40'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {IS_FAZON_MODE && (
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => {
+                setShowHistoricalTabs((prev) => {
+                  const next = !prev
+                  if (!next && ['payable', 'services', 'taxes'].includes(activeTab)) {
+                    setActiveTab('kpis')
+                  }
+                  return next
+                })
+              }}
+              className="text-[10px] font-black uppercase tracking-widest text-slate-400 hover:text-indigo-600 transition cursor-pointer px-2 py-1"
+            >
+              {showHistoricalTabs ? "Ocultar solapas históricas (OC / Servicios / IVA)" : "+ Mostrar solapas históricas (OC / Servicios / Impuestos)"}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Tab Panels */}

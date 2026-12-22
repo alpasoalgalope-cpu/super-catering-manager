@@ -24,7 +24,7 @@ export default async function VentasEventoPage({
       supabase.from("free_meal_rules").select("*"),
       supabase.from("sandwich_catalog").select("*").order("name", { ascending: true }),
       supabase.from("coordinators").select("id, name, company, phone").order("name", { ascending: true }),
-      supabase.from("vehicles").select("id, internal_name, plate, brand, client_id").order("internal_name", { ascending: true })
+      supabase.from("vehicles").select("id, internal_name, plate, brand, client_id, vehicle_type, capacity").order("internal_name", { ascending: true })
     ])
 
     return (

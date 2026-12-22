@@ -2,6 +2,11 @@
 
 import { createClient } from "@/lib/supabase/server"
 import { OnlineStoreEvent, OnlineOrder, OnlineCustomer, OnlineOrdersSummary } from "@/types/online-sales"
+import {
+  saveStoreEventProductsAction,
+  seedDefaultStoreEventProducts,
+  StoreProductConfigInput,
+} from "@/app/actions/store-catalog"
 
 // ============================================================
 // STORE EVENTS
@@ -46,22 +51,24 @@ export async function createStoreEventAction(data: {
   combo_vegan_name?: string
   combo_vegan_desc?: string
   commercial_rule_id?: string
+  store_products?: StoreProductConfigInput[]
 }) {
   const supabase = await createClient()
-  const deadline = data.sales_deadline || (data.available_dates?.[0] ? getDefaultSalesDeadline(data.available_dates[0]) : null)
+  const { store_products, ...storePayload } = data
+  const deadline = storePayload.sales_deadline || (storePayload.available_dates?.[0] ? getDefaultSalesDeadline(storePayload.available_dates[0]) : null)
   
   // Check if store already exists with this slug
   const { data: existing } = await supabase
     .from("online_store_events")
     .select("*")
-    .eq("slug", data.slug)
+    .eq("slug", storePayload.slug)
     .maybeSingle()
 
   if (existing) {
     const { data: updated, error: uErr } = await supabase
       .from("online_store_events")
       .update({
-        ...data,
+        ...storePayload,
         sales_deadline: deadline || null,
         is_active: true,
         updated_at: new Date().toISOString()
@@ -71,13 +78,18 @@ export async function createStoreEventAction(data: {
       .single()
 
     if (uErr) return { success: false, error: uErr.message }
+    if (store_products && store_products.length > 0) {
+      await saveStoreEventProductsAction(updated.id, store_products)
+    } else {
+      await seedDefaultStoreEventProducts(updated.id, storePayload)
+    }
     return { success: true, data: updated }
   }
 
   const { data: newStore, error } = await supabase
     .from("online_store_events")
     .insert([{
-      ...data,
+      ...storePayload,
       sales_deadline: deadline || null,
       is_active: true
     }])
@@ -85,16 +97,21 @@ export async function createStoreEventAction(data: {
     .single()
   
   if (error) return { success: false, error: error.message }
+  if (store_products && store_products.length > 0) {
+    await saveStoreEventProductsAction(newStore.id, store_products)
+  } else {
+    await seedDefaultStoreEventProducts(newStore.id, storePayload)
+  }
   return { success: true, data: newStore }
 }
 
 export async function updateStoreEventAction(
   storeId: string,
-  data: Partial<OnlineStoreEvent>
+  data: Partial<OnlineStoreEvent> & { store_products?: StoreProductConfigInput[] }
 ) {
   const supabase = await createClient()
   
-  const { id, created_at, updated_at, events_master, ...updateData } = data as any
+  const { id, created_at, updated_at, events_master, store_products, ...updateData } = data as any
   
   const { data: updated, error } = await supabase
     .from("online_store_events")
@@ -104,6 +121,17 @@ export async function updateStoreEventAction(
     .single()
   
   if (error) return { success: false, error: error.message }
+  if (store_products && store_products.length > 0) {
+    const prodRes = await saveStoreEventProductsAction(storeId, store_products)
+    if (!prodRes.success) return { success: false, error: prodRes.error }
+    // Re-fetch updated store after legacy sync
+    const { data: refreshed } = await supabase
+      .from("online_store_events")
+      .select("*, events_master(id, event_date, show_name, status, venues(name))")
+      .eq("id", storeId)
+      .single()
+    return { success: true, data: refreshed || updated }
+  }
   return { success: true, data: updated }
 }
 
@@ -367,8 +395,13 @@ export async function autoSyncStoresForConfirmedEventsAction() {
           commercial_rule_id: prices.ruleId
         }
 
-        const { error: insErr } = await supabase.from("online_store_events").insert([storeData])
-        if (!insErr) {
+        const { data: insertedStore, error: insErr } = await supabase
+          .from("online_store_events")
+          .insert([storeData])
+          .select("id")
+          .single()
+        if (!insErr && insertedStore) {
+          await seedDefaultStoreEventProducts(insertedStore.id, storeData)
           existingSlugs.add(rawSlug)
           createdCount++
         }
@@ -418,8 +451,13 @@ export async function autoSyncStoresForConfirmedEventsAction() {
           commercial_rule_id: prices.ruleId
         }
 
-        const { error: insErr } = await supabase.from("online_store_events").insert([storeData])
-        if (!insErr) {
+        const { data: insertedStore, error: insErr } = await supabase
+          .from("online_store_events")
+          .insert([storeData])
+          .select("id")
+          .single()
+        if (!insErr && insertedStore) {
+          await seedDefaultStoreEventProducts(insertedStore.id, storeData)
           existingSlugs.add(rawSlug)
           createdCount++
         }

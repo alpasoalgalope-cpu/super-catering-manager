@@ -1,8 +1,47 @@
+import type { Metadata } from 'next'
 import { supabase } from '@/lib/supabase'
 import PassengerStore from '@/components/tienda/PassengerStore'
 import { notFound } from 'next/navigation'
+import { ResolvedStoreProduct } from '@/types/online-sales'
 
 export const dynamic = 'force-dynamic'
+
+export async function generateMetadata({
+  params,
+}: {
+  params: { slug: string }
+}): Promise<Metadata> {
+  const { data: store } = await supabase
+    .from('online_store_events')
+    .select('title, subtitle, banner_image_url, events_master(show_name, event_date, venues(name))')
+    .eq('slug', params.slug)
+    .maybeSingle()
+
+  const evMaster = store?.events_master
+    ? (Array.isArray(store.events_master) ? store.events_master[0] : store.events_master)
+    : null
+  const showName = evMaster?.show_name || store?.title?.split(/[—–-]/)[0]?.trim() || 'Viandas para tu viaje'
+  const pageTitle = store?.title ? `${store.title} | Viandas para tu viaje` : `${showName} | Viandas para tu viaje`
+  const description = `Viandas para tu viaje — Pedí online para ${showName}.`
+  const ogImage = store?.banner_image_url || '/images/ciabatta_combo.jpg'
+
+  return {
+    title: pageTitle,
+    description,
+    openGraph: {
+      title: showName,
+      description: 'Viandas para tu viaje — Pedí online',
+      type: 'website',
+      images: [{ url: ogImage }],
+    },
+    twitter: {
+      card: 'summary_large_image',
+      title: showName,
+      description: 'Viandas para tu viaje — Pedí online',
+      images: [ogImage],
+    },
+  }
+}
 
 function slugify(text: string) {
   return text
@@ -323,7 +362,130 @@ export default async function TiendaPage({ params }: Props) {
     }
   }
 
+  // Resolve store products from catalog (store_event_products + store_catalog_products)
+  // Fallback seamlessly to the 4 legacy combo_* columns if this store doesn't have rows yet
+  let resolvedProducts: ResolvedStoreProduct[] = []
+  try {
+    const [{ data: storeProductRows }, { data: catalogRows }] = await Promise.all([
+      supabase
+        .from('store_event_products')
+        .select('*, store_catalog_products(*)')
+        .eq('store_event_id', store.id),
+      supabase
+        .from('store_catalog_products')
+        .select('*')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true }),
+    ])
+
+    if (storeProductRows && storeProductRows.length > 0) {
+      resolvedProducts = storeProductRows
+        .filter((row: any) => {
+          const cat = Array.isArray(row.store_catalog_products)
+            ? row.store_catalog_products[0]
+            : row.store_catalog_products
+          return Boolean(row.is_enabled) && cat && cat.is_active !== false
+        })
+        .map((row: any) => {
+          const cat = Array.isArray(row.store_catalog_products)
+            ? row.store_catalog_products[0]
+            : row.store_catalog_products
+          const effectivePrice =
+            row.custom_price !== null && row.custom_price !== undefined
+              ? Number(row.custom_price)
+              : Number(cat.default_price) || 0
+          return {
+            product_id: cat.id,
+            slug: cat.slug,
+            name: row.custom_name || cat.name,
+            description: row.custom_description || cat.description || null,
+            category: cat.category || 'Viandas',
+            price: effectivePrice,
+            image_url: cat.image_url || null,
+            badge: cat.badge || null,
+            sort_order: row.sort_order ?? cat.sort_order ?? 100,
+            counts_for_commission: Boolean(cat.counts_for_commission),
+            legacy_slot: cat.legacy_slot || null,
+          } as ResolvedStoreProduct
+        })
+        .sort((a: ResolvedStoreProduct, b: ResolvedStoreProduct) => {
+          if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order
+          return a.name.localeCompare(b.name)
+        })
+    } else {
+      // Fallback for older / auto-created stores without store_event_products rows
+      const bySlot = new Map<string, any>()
+      ;(catalogRows || []).forEach((c: any) => {
+        if (c.legacy_slot) bySlot.set(c.legacy_slot, c)
+      })
+
+      const legacyConfigs: Array<{
+        slot: 'tradicional' | 'vegetariano' | 'sintacc' | 'vegano'
+        enabled: boolean | undefined
+        name: string
+        desc: string | null | undefined
+        price: number
+        sort: number
+      }> = [
+        {
+          slot: 'tradicional',
+          enabled: store.combo_trad_enabled,
+          name: store.combo_trad_name || 'Combo Tradicional',
+          desc: store.combo_trad_desc,
+          price: Number(store.combo_trad_price) || 0,
+          sort: 10,
+        },
+        {
+          slot: 'vegetariano',
+          enabled: store.combo_veg_enabled,
+          name: store.combo_veg_name || 'Combo Vegetariano',
+          desc: store.combo_veg_desc,
+          price: Number(store.combo_veg_price) || 0,
+          sort: 20,
+        },
+        {
+          slot: 'sintacc',
+          enabled: store.combo_sintacc_enabled,
+          name: store.combo_sintacc_name || 'Combo Sin TACC',
+          desc: store.combo_sintacc_desc,
+          price: Number(store.combo_sintacc_price) || 0,
+          sort: 30,
+        },
+        {
+          slot: 'vegano',
+          enabled: store.combo_vegan_enabled,
+          name: store.combo_vegan_name || 'Combo Vegano',
+          desc: store.combo_vegan_desc,
+          price: Number(store.combo_vegan_price) || 0,
+          sort: 40,
+        },
+      ]
+
+      resolvedProducts = legacyConfigs
+        .filter((cfg) => cfg.enabled !== false)
+        .map((cfg) => {
+          const cat = bySlot.get(cfg.slot)
+          return {
+            product_id: cat?.id || `legacy-${cfg.slot}`,
+            slug: cat?.slug || `legacy-${cfg.slot}`,
+            name: cfg.name,
+            description: cfg.desc || cat?.description || null,
+            category: 'Viandas',
+            price: cfg.price,
+            image_url: cat?.image_url || (cfg.slot === 'sintacc' ? '/images/sintacc_packaged.jpg' : null),
+            badge: cat?.badge || (cfg.slot === 'sintacc' ? 'Apto Celíacos' : null),
+            sort_order: cat?.sort_order ?? cfg.sort,
+            counts_for_commission: true,
+            legacy_slot: cfg.slot,
+          } as ResolvedStoreProduct
+        })
+    }
+  } catch {
+    // Graceful fallback if migration 039 hasn't been executed yet
+    resolvedProducts = []
+  }
+
   return (
-    <PassengerStore store={store} busAssignments={busAssignments} />
+    <PassengerStore store={store} busAssignments={busAssignments} products={resolvedProducts} />
   )
 }

@@ -10,6 +10,7 @@ type Coordinator = {
   name: string
   phone: string
   company: string
+  alias?: string | null
   created_at: string
 }
 
@@ -63,6 +64,7 @@ export default function CoordinatorList({ initialData }: { initialData: Coordina
               <th className="text-left p-4 font-semibold border-b border-slate-200">Nombre</th>
               <th className="text-left p-4 font-semibold border-b border-slate-200">Teléfono</th>
               <th className="text-left p-4 font-semibold border-b border-slate-200">Empresa</th>
+              <th className="text-left p-4 font-semibold border-b border-slate-200">Alias</th>
               <th className="text-right p-4 font-semibold border-b border-slate-200">Acciones</th>
             </tr>
           </thead>
@@ -76,6 +78,7 @@ export default function CoordinatorList({ initialData }: { initialData: Coordina
                     {coord.company}
                   </span>
                 </td>
+                <td className="p-4 text-slate-600 font-mono text-xs">{coord.alias || <span className="text-slate-300">—</span>}</td>
                 <td className="p-4 text-right space-x-2">
                   <button
                     onClick={() => handleEdit(coord)}
@@ -94,7 +97,7 @@ export default function CoordinatorList({ initialData }: { initialData: Coordina
             ))}
             {initialData.length === 0 && (
               <tr>
-                <td colSpan={4} className="p-10 text-center text-slate-400">
+                <td colSpan={5} className="p-10 text-center text-slate-400">
                   No hay coordinadores registrados.
                 </td>
               </tr>

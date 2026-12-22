@@ -9,6 +9,7 @@ type Coordinator = {
   name: string
   phone: string
   company: string
+  alias?: string | null
 }
 
 export default function CoordinatorModal({
@@ -51,20 +52,18 @@ export default function CoordinatorModal({
     const name = formData.get("name") as string
     const phone = formData.get("phone") as string
     const company = formData.get("company") as string
+    const alias = ((formData.get("alias") as string) || "").trim() || null
 
-    let result;
+    const save = (payload: Record<string, any>) =>
+      coordinator?.id
+        ? supabase.from("coordinators").update(payload).eq("id", coordinator.id).select()
+        : supabase.from("coordinators").insert([payload]).select()
 
-    if (coordinator?.id) {
-      result = await supabase
-        .from("coordinators")
-        .update({ name, phone, company })
-        .eq("id", coordinator.id)
-        .select()
-    } else {
-      result = await supabase
-        .from("coordinators")
-        .insert([{ name, phone, company }])
-        .select()
+    let result = await save({ name, phone, company, alias })
+
+    // Si todavía no se ejecutó la migración 036 (columna alias inexistente), guardar sin alias
+    if (result.error && /alias/i.test(result.error.message || "")) {
+      result = await save({ name, phone, company })
     }
 
     setLoading(false)
@@ -134,6 +133,16 @@ export default function CoordinatorModal({
                 </option>
               ))}
             </select>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label className="text-sm font-medium text-slate-700">Alias de pago (CBU / Mercado Pago)</label>
+            <input
+              name="alias"
+              defaultValue={coordinator?.alias || ""}
+              placeholder="Ej. nombre.apellido.mp"
+              className="rounded-md border border-slate-300 px-3 py-2 outline-none focus:border-[#7FB3D5] focus:ring-1 focus:ring-[#7FB3D5]"
+            />
           </div>
 
           <div className="mt-6 flex justify-end gap-3 pt-4 border-t border-slate-100">

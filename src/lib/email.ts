@@ -304,13 +304,29 @@ export async function sendOrderConfirmationEmail(orderId: string, options?: { fo
       return { success: true, skipped: true, message: "Correo ya enviado previamente" }
     }
 
-    // 3. Prepare combo items
-    const combos = [
-      { name: "Combo Tradicional", qty: Number(order.qty_tradicional) || 0, unit_price: Number(order.price_trad_unit) || 0, subtotal: (Number(order.qty_tradicional) || 0) * (Number(order.price_trad_unit) || 0) },
-      { name: "Combo Vegetariano", qty: Number(order.qty_vegetariano) || 0, unit_price: Number(order.price_veg_unit) || 0, subtotal: (Number(order.qty_vegetariano) || 0) * (Number(order.price_veg_unit) || 0) },
-      { name: "Combo Sin TACC", qty: Number(order.qty_sintacc) || 0, unit_price: Number(order.price_sintacc_unit) || 0, subtotal: (Number(order.qty_sintacc) || 0) * (Number(order.price_sintacc_unit) || 0) },
-      { name: "Combo Vegano", qty: Number(order.qty_vegano) || 0, unit_price: Number(order.price_vegan_unit) || 0, subtotal: (Number(order.qty_vegano) || 0) * (Number(order.price_vegan_unit) || 0) },
-    ]
+    // 3. Prepare order items (prefer flexible items_breakdown when present, fallback to legacy qty_*)
+    const breakdownItems = Array.isArray((order as any).items_breakdown)
+      ? (order as any).items_breakdown.filter((it: any) => Number(it?.qty) > 0)
+      : []
+
+    const combos =
+      breakdownItems.length > 0
+        ? breakdownItems.map((it: any) => {
+            const q = Number(it.qty) || 0
+            const uPrice = Number(it.unit_price) || 0
+            return {
+              name: it.name || "Producto",
+              qty: q,
+              unit_price: uPrice,
+              subtotal: Number(it.subtotal) || q * uPrice,
+            }
+          })
+        : [
+            { name: "Combo Tradicional", qty: Number(order.qty_tradicional) || 0, unit_price: Number(order.price_trad_unit) || 0, subtotal: (Number(order.qty_tradicional) || 0) * (Number(order.price_trad_unit) || 0) },
+            { name: "Combo Vegetariano", qty: Number(order.qty_vegetariano) || 0, unit_price: Number(order.price_veg_unit) || 0, subtotal: (Number(order.qty_vegetariano) || 0) * (Number(order.price_veg_unit) || 0) },
+            { name: "Combo Sin TACC", qty: Number(order.qty_sintacc) || 0, unit_price: Number(order.price_sintacc_unit) || 0, subtotal: (Number(order.qty_sintacc) || 0) * (Number(order.price_sintacc_unit) || 0) },
+            { name: "Combo Vegano", qty: Number(order.qty_vegano) || 0, unit_price: Number(order.price_vegan_unit) || 0, subtotal: (Number(order.qty_vegano) || 0) * (Number(order.price_vegan_unit) || 0) },
+          ]
 
     const eventTitle = order.online_store_events?.events_master?.show_name || order.online_store_events?.title || "Evento / Viaje"
     const travelDate = order.travel_date || order.online_store_events?.events_master?.event_date || ""
@@ -567,12 +583,28 @@ export async function sendOrderPendingEmail(orderId: string) {
       return { success: true, skipped: true }
     }
 
-    const combos = [
-      { name: "Combo Tradicional", qty: Number(order.qty_tradicional) || 0, unit_price: Number(order.price_trad_unit) || 0, subtotal: (Number(order.qty_tradicional) || 0) * (Number(order.price_trad_unit) || 0) },
-      { name: "Combo Vegetariano", qty: Number(order.qty_vegetariano) || 0, unit_price: Number(order.price_veg_unit) || 0, subtotal: (Number(order.qty_vegetariano) || 0) * (Number(order.price_veg_unit) || 0) },
-      { name: "Combo Sin TACC", qty: Number(order.qty_sintacc) || 0, unit_price: Number(order.price_sintacc_unit) || 0, subtotal: (Number(order.qty_sintacc) || 0) * (Number(order.price_sintacc_unit) || 0) },
-      { name: "Combo Vegano", qty: Number(order.qty_vegano) || 0, unit_price: Number(order.price_vegan_unit) || 0, subtotal: (Number(order.qty_vegano) || 0) * (Number(order.price_vegan_unit) || 0) },
-    ]
+    const pendingBreakdown = Array.isArray((order as any).items_breakdown)
+      ? (order as any).items_breakdown.filter((it: any) => Number(it?.qty) > 0)
+      : []
+
+    const combos =
+      pendingBreakdown.length > 0
+        ? pendingBreakdown.map((it: any) => {
+            const q = Number(it.qty) || 0
+            const uPrice = Number(it.unit_price) || 0
+            return {
+              name: it.name || "Producto",
+              qty: q,
+              unit_price: uPrice,
+              subtotal: Number(it.subtotal) || q * uPrice,
+            }
+          })
+        : [
+            { name: "Combo Tradicional", qty: Number(order.qty_tradicional) || 0, unit_price: Number(order.price_trad_unit) || 0, subtotal: (Number(order.qty_tradicional) || 0) * (Number(order.price_trad_unit) || 0) },
+            { name: "Combo Vegetariano", qty: Number(order.qty_vegetariano) || 0, unit_price: Number(order.price_veg_unit) || 0, subtotal: (Number(order.qty_vegetariano) || 0) * (Number(order.price_veg_unit) || 0) },
+            { name: "Combo Sin TACC", qty: Number(order.qty_sintacc) || 0, unit_price: Number(order.price_sintacc_unit) || 0, subtotal: (Number(order.qty_sintacc) || 0) * (Number(order.price_sintacc_unit) || 0) },
+            { name: "Combo Vegano", qty: Number(order.qty_vegano) || 0, unit_price: Number(order.price_vegan_unit) || 0, subtotal: (Number(order.qty_vegano) || 0) * (Number(order.price_vegan_unit) || 0) },
+          ]
 
     const eventTitle = order.online_store_events?.events_master?.show_name || order.online_store_events?.title || "Evento / Viaje"
     const travelDate = order.travel_date || order.online_store_events?.events_master?.event_date || ""
@@ -652,6 +684,9 @@ export interface FirstCutItemSummary {
     vegana: { recipeName: string; qty: number; companies: string[] }[]
     sin_tacc: { recipeName: string; qty: number; companies: string[] }[]
   }
+
+  // Extras / Postres / Chipá (bulto aparte, envueltos individuales)
+  extrasBreakdown?: { name: string; category: string; qty: number }[]
 
   // Gran Total a Elaborar
   grandTotal: number
@@ -932,6 +967,40 @@ export function generateFirstCutProductionHtml(data: FirstCutItemSummary): strin
             </td>
           </tr>
 
+          ${data.extrasBreakdown && data.extrasBreakdown.length > 0 ? `
+          <!-- 3B. Extras / Postres / Chipá (Bulto aparte - Envueltos individuales) -->
+          <tr>
+            <td style="padding: 8px 36px 16px;">
+              <div style="border-bottom: 2px solid #b45309; padding-bottom: 8px; margin-bottom: 14px;">
+                <h2 style="font-size: 15px; font-weight: 900; color: #b45309; text-transform: uppercase; letter-spacing: 0.5px; margin: 0;">
+                  🍰 Extras / Postres / Chipá — Bulto Aparte (Envueltos Individuales)
+                </h2>
+              </div>
+
+              <table width="100%" cellpadding="0" cellspacing="0" style="border: 1px solid #fcd34d; border-radius: 14px; overflow: hidden; font-size: 13px;">
+                <thead>
+                  <tr style="background-color: #fef3c7; color: #92400e; font-weight: 800; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px;">
+                    <th style="padding: 10px 14px; text-align: left;">Producto</th>
+                    <th style="padding: 10px 14px; text-align: left;">Categoría</th>
+                    <th style="padding: 10px 14px; text-align: center;">Cantidad</th>
+                    <th style="padding: 10px 14px; text-align: left;">Presentación</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${data.extrasBreakdown.map(ex => `
+                  <tr style="border-bottom: 1px solid #fef3c7;">
+                    <td style="padding: 10px 14px; font-weight: 800; color: #1e293b;">${ex.name}</td>
+                    <td style="padding: 10px 14px; color: #64748b; font-size: 12px; font-weight: 600;">${ex.category || 'Extras'}</td>
+                    <td align="center" style="padding: 10px 14px; font-weight: 900; color: #b45309; font-size: 15px;">${ex.qty} un.</td>
+                    <td style="padding: 10px 14px; color: #78350f; font-size: 12px; font-weight: 700;">Envuelto individual • Bulto aparte</td>
+                  </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </td>
+          </tr>
+          ` : ''}
+
           <!-- 4. Notas Operativas al Pie -->
           <tr>
             <td style="padding: 12px 36px 36px;">
@@ -943,6 +1012,10 @@ export function generateFirstCutProductionHtml(data: FirstCutItemSummary): strin
                   <li style="margin-bottom: 6px;">
                     Todos los sándwiches van en su packaging individual (caja media pizza, papel parafinado, servilletas y sobrecitos de mayonesa).
                   </li>
+                  ${data.extrasBreakdown && data.extrasBreakdown.length > 0 ? `
+                  <li style="margin-bottom: 6px; color: #92400e; font-weight: 800;">
+                    🍰 <strong>EXTRAS / POSTRES / CHIPÁ:</strong> Preparar <strong>envueltos individuales en bulto aparte</strong>, rotulados y separados de las cajas de sándwiches.
+                  </li>` : ''}
                   ${JSON.stringify(data.recipeBreakdown || {}).toLowerCase().includes('pbt') || JSON.stringify(data.recipeBreakdown || {}).toLowerCase().includes('pebete') ? `
                   <li style="margin-bottom: 8px; color: #991b1b; font-weight: 800; background-color: #fee2e2; padding: 8px 12px; border-radius: 8px; list-style-type: none; margin-left: -18px;">
                     🚨 <strong>ATENCIÓN COCINA / EMPAQUE:</strong> Se incluye producción en <strong>PAN PEBETE (PBT)</strong> para empresas específicas (ej. Terco Tour). Separar, rotular y empaquetar en bultos diferenciados de las Ciabattas.
@@ -1075,7 +1148,7 @@ export async function sendFirstCutProductionEmail({
     })
 
     // 3. Fetch Event Sales Headers (Ventas manuales / por evento)
-    const { data: salesHeaders } = await supabase
+    let salesHeadersRes = await supabase
       .from("event_sales_headers")
       .select(`
         id,
@@ -1087,6 +1160,7 @@ export async function sendFirstCutProductionEmail({
           sin_tacc,
           water_qty,
           water,
+          extras_breakdown,
           recipe_trad_id,
           recipe_veg_id,
           recipe_vegan_id,
@@ -1094,6 +1168,29 @@ export async function sendFirstCutProductionEmail({
         )
       `)
       .eq("event_master_id", effectiveEventId)
+
+    if (salesHeadersRes.error && salesHeadersRes.error.message?.includes("extras_breakdown")) {
+      salesHeadersRes = await supabase
+        .from("event_sales_headers")
+        .select(`
+          id,
+          company_name,
+          event_sales_units (
+            traditional,
+            vegetarian,
+            vegana,
+            sin_tacc,
+            water_qty,
+            water,
+            recipe_trad_id,
+            recipe_veg_id,
+            recipe_vegan_id,
+            recipe_sintacc_id
+          )
+        `)
+        .eq("event_master_id", effectiveEventId) as any
+    }
+    const salesHeaders = salesHeadersRes.data
 
     // 4. Fetch Online Stores & Paid Orders for this event
     const { data: stores } = await supabase
@@ -1104,13 +1201,31 @@ export async function sendFirstCutProductionEmail({
     const storeIds = (stores || []).map(s => s.id)
     let onlineOrders: any[] = []
     if (storeIds.length > 0) {
-      const { data: orders } = await supabase
+      let ordersRes = await supabase
         .from("online_orders")
-        .select("store_event_id, status, qty_tradicional, qty_vegetariano, qty_sintacc, qty_vegano, bus_identifier")
+        .select("store_event_id, status, qty_tradicional, qty_vegetariano, qty_sintacc, qty_vegano, items_breakdown, bus_identifier")
         .in("store_event_id", storeIds)
         .eq("status", "paid")
-      onlineOrders = orders || []
+      if (ordersRes.error && ordersRes.error.message?.includes("items_breakdown")) {
+        ordersRes = await supabase
+          .from("online_orders")
+          .select("store_event_id, status, qty_tradicional, qty_vegetariano, qty_sintacc, qty_vegano, bus_identifier")
+          .in("store_event_id", storeIds)
+          .eq("status", "paid") as any
+      }
+      onlineOrders = ordersRes.data || []
     }
+
+    const extrasAggMap: Record<string, { name: string; category: string; qty: number }> = {}
+    const addCutExtra = (name: string, category: string, qty: number) => {
+      if (!name || qty <= 0) return
+      const key = name.trim().toLowerCase()
+      if (!extrasAggMap[key]) {
+        extrasAggMap[key] = { name: name.trim(), category: category || "Extras", qty: 0 }
+      }
+      extrasAggMap[key].qty += qty
+    }
+    const companiesWithHeaderExtras = new Set<string>()
 
     // Set of companies with confirmed sales to avoid duplicates in projections!
     const confirmedCompanies = new Set<string>()
@@ -1199,6 +1314,26 @@ export async function sendFirstCutProductionEmail({
             breakdownMap.sin_tacc[rName].qty += sinQty
             if (comp) breakdownMap.sin_tacc[rName].companies.add(comp)
           }
+
+          // Extras / Postres cargados en Ventas por Evento
+          if (u.extras_breakdown) {
+            try {
+              const exArr = typeof u.extras_breakdown === "string" ? JSON.parse(u.extras_breakdown) : u.extras_breakdown
+              if (Array.isArray(exArr)) {
+                let unitHasExtras = false
+                exArr.forEach((ex: any) => {
+                  const q = Number(ex?.qty) || 0
+                  if (q > 0 && ex?.name) {
+                    addCutExtra(ex.name, ex.category || "Extras", q)
+                    unitHasExtras = true
+                  }
+                })
+                if (unitHasExtras && compClean) {
+                  companiesWithHeaderExtras.add(compClean)
+                }
+              }
+            } catch {}
+          }
         })
 
         const hTotal = hTrad + hVeg + hSin + hVegana
@@ -1249,11 +1384,24 @@ export async function sendFirstCutProductionEmail({
       let oSin = 0
       let oVegana = 0
 
+      const storeTitleById = new Map<string, string>()
+      ;(stores || []).forEach((s: any) => storeTitleById.set(s.id, normalizeStr(s.title || s.slug || "")))
+
       onlineOrders.forEach(o => {
         oTrad += Number(o.qty_tradicional) || 0
         oVeg += Number(o.qty_vegetariano) || 0
         oSin += Number(o.qty_sintacc) || 0
         oVegana += Number(o.qty_vegano) || 0
+
+        const sTitle = storeTitleById.get(o.store_event_id) || ""
+        const alreadyInHeader = Array.from(companiesWithHeaderExtras).some(c => sTitle.includes(c))
+        if (!alreadyInHeader && Array.isArray(o.items_breakdown)) {
+          o.items_breakdown.forEach((it: any) => {
+            if (!it?.legacy_slot) {
+              addCutExtra(it?.name, it?.category || "Extras", Number(it?.qty) || 0)
+            }
+          })
+        }
       })
 
       const oTotal = oTrad + oVeg + oSin + oVegana
@@ -1457,6 +1605,7 @@ export async function sendFirstCutProductionEmail({
       projWater: projTotalWater,
       projBreakdown,
       recipeBreakdown,
+      extrasBreakdown: Object.values(extrasAggMap).sort((a, b) => b.qty - a.qty),
       grandTotal,
       grandTrad,
       grandVeg,
@@ -1846,7 +1995,7 @@ export async function sendConsolidatedProductionCutEmail({
     })
 
     // Consultar ventas por evento de TODOS los eventos del día
-    const { data: salesHeaders } = await supabase
+    let salesHeadersRes = await supabase
       .from("event_sales_headers")
       .select(`
         id,
@@ -1859,6 +2008,7 @@ export async function sendConsolidatedProductionCutEmail({
           sin_tacc,
           water_qty,
           water,
+          extras_breakdown,
           recipe_trad_id,
           recipe_veg_id,
           recipe_vegan_id,
@@ -1866,6 +2016,30 @@ export async function sendConsolidatedProductionCutEmail({
         )
       `)
       .in("event_master_id", eventIds)
+
+    if (salesHeadersRes.error && salesHeadersRes.error.message?.includes("extras_breakdown")) {
+      salesHeadersRes = await supabase
+        .from("event_sales_headers")
+        .select(`
+          id,
+          event_master_id,
+          company_name,
+          event_sales_units (
+            traditional,
+            vegetarian,
+            vegana,
+            sin_tacc,
+            water_qty,
+            water,
+            recipe_trad_id,
+            recipe_veg_id,
+            recipe_vegan_id,
+            recipe_sintacc_id
+          )
+        `)
+        .in("event_master_id", eventIds) as any
+    }
+    const salesHeaders = salesHeadersRes.data
 
     // Consultar tiendas online y pedidos de TODOS los eventos del día
     const { data: stores } = await supabase
@@ -1876,13 +2050,31 @@ export async function sendConsolidatedProductionCutEmail({
     const storeIds = (stores || []).map(s => s.id)
     let onlineOrders: any[] = []
     if (storeIds.length > 0) {
-      const { data: orders } = await supabase
+      let ordersRes = await supabase
         .from("online_orders")
-        .select("store_event_id, status, qty_tradicional, qty_vegetariano, qty_sintacc, qty_vegano, bus_identifier")
+        .select("store_event_id, status, qty_tradicional, qty_vegetariano, qty_sintacc, qty_vegano, items_breakdown, bus_identifier")
         .in("store_event_id", storeIds)
         .eq("status", "paid")
-      onlineOrders = orders || []
+      if (ordersRes.error && ordersRes.error.message?.includes("items_breakdown")) {
+        ordersRes = await supabase
+          .from("online_orders")
+          .select("store_event_id, status, qty_tradicional, qty_vegetariano, qty_sintacc, qty_vegano, bus_identifier")
+          .in("store_event_id", storeIds)
+          .eq("status", "paid") as any
+      }
+      onlineOrders = ordersRes.data || []
     }
+
+    const extrasAggMap: Record<string, { name: string; category: string; qty: number }> = {}
+    const addCutExtra = (name: string, category: string, qty: number) => {
+      if (!name || qty <= 0) return
+      const key = name.trim().toLowerCase()
+      if (!extrasAggMap[key]) {
+        extrasAggMap[key] = { name: name.trim(), category: category || "Extras", qty: 0 }
+      }
+      extrasAggMap[key].qty += qty
+    }
+    const companiesWithHeaderExtras = new Set<string>()
 
     const confirmedCompanies = new Set<string>()
     const soldSources: FirstCutItemSummary["soldSources"] = []
@@ -1969,6 +2161,26 @@ export async function sendConsolidatedProductionCutEmail({
             breakdownMap.sin_tacc[rName].qty += sinQty
             if (comp) breakdownMap.sin_tacc[rName].companies.add(comp)
           }
+
+          // Extras / Postres cargados en Ventas por Evento
+          if (u.extras_breakdown) {
+            try {
+              const exArr = typeof u.extras_breakdown === "string" ? JSON.parse(u.extras_breakdown) : u.extras_breakdown
+              if (Array.isArray(exArr)) {
+                let unitHasExtras = false
+                exArr.forEach((ex: any) => {
+                  const q = Number(ex?.qty) || 0
+                  if (q > 0 && ex?.name) {
+                    addCutExtra(ex.name, ex.category || "Extras", q)
+                    unitHasExtras = true
+                  }
+                })
+                if (unitHasExtras && compClean) {
+                  companiesWithHeaderExtras.add(compClean)
+                }
+              }
+            } catch {}
+          }
         })
 
         const hTotal = hTrad + hVeg + hSin + hVegana
@@ -2013,11 +2225,24 @@ export async function sendConsolidatedProductionCutEmail({
       let oSin = 0
       let oVegana = 0
 
+      const storeTitleById = new Map<string, string>()
+      ;(stores || []).forEach((s: any) => storeTitleById.set(s.id, normalizeStr(s.title || s.slug || "")))
+
       onlineOrders.forEach(o => {
         oTrad += Number(o.qty_tradicional) || 0
         oVeg += Number(o.qty_vegetariano) || 0
         oSin += Number(o.qty_sintacc) || 0
         oVegana += Number(o.qty_vegano) || 0
+
+        const sTitle = storeTitleById.get(o.store_event_id) || ""
+        const alreadyInHeader = Array.from(companiesWithHeaderExtras).some(c => sTitle.includes(c))
+        if (!alreadyInHeader && Array.isArray(o.items_breakdown)) {
+          o.items_breakdown.forEach((it: any) => {
+            if (!it?.legacy_slot) {
+              addCutExtra(it?.name, it?.category || "Extras", Number(it?.qty) || 0)
+            }
+          })
+        }
       })
 
       const oTotal = oTrad + oVeg + oSin + oVegana
@@ -2201,6 +2426,7 @@ export async function sendConsolidatedProductionCutEmail({
       projWater: projTotalWater,
       projBreakdown,
       recipeBreakdown,
+      extrasBreakdown: Object.values(extrasAggMap).sort((a, b) => b.qty - a.qty),
       grandTotal,
       grandTrad,
       grandVeg,

@@ -100,6 +100,8 @@ export default function CoordinatorPortal({
     let vegan = 0
     let totalViandas = 0
     let totalMoney = 0
+    let totalExtrasQty = 0
+    const extrasMap: Record<string, { name: string; category: string; qty: number }> = {}
 
     ordersList.forEach(o => {
       const qTrad = Number(o.qty_tradicional) || 0
@@ -113,6 +115,24 @@ export default function CoordinatorPortal({
       vegan += qVegan
       totalViandas += (qTrad + qVeg + qStacc + qVegan)
       totalMoney += Number(o.total_amount) || 0
+
+      if (Array.isArray(o.items_breakdown)) {
+        o.items_breakdown.forEach((it: any) => {
+          if (it.legacy_slot) return
+          const q = Number(it.qty) || 0
+          if (q <= 0) return
+          const key = (it.name || 'Extra').trim().toLowerCase()
+          if (!extrasMap[key]) {
+            extrasMap[key] = {
+              name: it.name || 'Extra',
+              category: it.category || 'Extras',
+              qty: 0,
+            }
+          }
+          extrasMap[key].qty += q
+          totalExtrasQty += q
+        })
+      }
     })
 
     return {
@@ -121,6 +141,8 @@ export default function CoordinatorPortal({
       sintacc,
       vegan,
       totalViandas,
+      totalExtrasQty,
+      extrasList: Object.values(extrasMap).sort((a, b) => b.qty - a.qty),
       totalMoney,
       totalPassengers: ordersList.length
     }
@@ -228,6 +250,12 @@ export default function CoordinatorPortal({
     if (totals.veg > 0) text += `  • Vegetariano: ${totals.veg}\n`
     if (totals.sintacc > 0) text += `  • Sin TACC: ${totals.sintacc}\n`
     if (totals.vegan > 0) text += `  • Vegano: ${totals.vegan}\n`
+    if (totals.extrasList.length > 0) {
+      text += `\n🍰 *BULTO EXTRAS / POSTRES (aparte, envueltos individuales): ${totals.totalExtrasQty} u.*\n`
+      totals.extrasList.forEach(ex => {
+        text += `  • ${ex.name}: ${ex.qty}\n`
+      })
+    }
     text += `\n📝 *DETALLE DE PASAJEROS:*\n`
 
     ordersList.forEach((o, i) => {
@@ -241,6 +269,11 @@ export default function CoordinatorPortal({
       if (o.qty_vegetariano > 0) items.push(`${o.qty_vegetariano}x Veg`)
       if (o.qty_sintacc > 0) items.push(`${o.qty_sintacc}x Sin TACC`)
       if (o.qty_vegano > 0) items.push(`${o.qty_vegano}x Vegano`)
+      if (Array.isArray(o.items_breakdown)) {
+        o.items_breakdown
+          .filter((it: any) => !it.legacy_slot && Number(it.qty) > 0)
+          .forEach((ex: any) => items.push(`+ ${ex.qty}x ${ex.name}`))
+      }
 
       text += `${i + 1}. ${name} ${phone} ${busId} ➔ ${items.join(', ')} ✅\n`
     })
@@ -390,6 +423,32 @@ export default function CoordinatorPortal({
               </span>
             </div>
           </div>
+
+          {/* Resumen Bulto Extras / Postres */}
+          {totals.extrasList.length > 0 && (
+            <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] font-black uppercase tracking-wider text-amber-800 block">
+                    🍰 Bulto Extras / Postres (Aparte — envueltos individuales)
+                  </span>
+                </div>
+                <span className="text-xs font-black bg-amber-200/80 text-amber-950 px-2.5 py-0.5 rounded-full">
+                  {totals.totalExtrasQty} u.
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {totals.extrasList.map((ex) => (
+                  <span
+                    key={ex.name}
+                    className="bg-white border border-amber-200 text-amber-950 text-xs font-black px-3 py-1.5 rounded-xl shadow-2xs"
+                  >
+                    {ex.qty}x {ex.name}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* 3. Planilla y Listado Detallado de Pasajeros Compradores */}
@@ -503,6 +562,17 @@ export default function CoordinatorPortal({
                             {o.qty_vegano}x Vegano
                           </span>
                         )}
+                        {Array.isArray(o.items_breakdown) &&
+                          o.items_breakdown
+                            .filter((it: any) => !it.legacy_slot && Number(it.qty) > 0)
+                            .map((ex: any, exIdx: number) => (
+                              <span
+                                key={`ex-${exIdx}`}
+                                className="bg-rose-50 text-rose-900 border border-rose-200 text-[10px] font-black px-2.5 py-1 rounded-xl"
+                              >
+                                + {ex.qty}x {ex.name}
+                              </span>
+                            ))}
                       </div>
 
                       <button

@@ -3,8 +3,9 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
-import { Calculator, CalendarDays, DollarSign, BarChart3, ChefHat, ShoppingCart, Store, PanelLeft, PanelLeftClose } from "lucide-react";
+import { Calculator, CalendarDays, DollarSign, BarChart3, ChefHat, ShoppingCart, Store, PanelLeft, PanelLeftClose, Droplets, Wallet } from "lucide-react";
 import { useSidebar } from "./SidebarContext";
+import { IS_FAZON_MODE } from "@/lib/business-mode";
 
 export default function Topbar() {
   const [role, setRole] = useState<string | null>(null);
@@ -58,49 +59,98 @@ export default function Topbar() {
           <Link 
             href="/produccion" 
             className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-50 text-rose-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-rose-100 hover:bg-rose-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
-            title="Consolidado Cocina"
+            title={IS_FAZON_MODE ? "Pedido Graciela" : "Consolidado Cocina"}
           >
-            <ChefHat size={13} /> Consolidado Cocina
-          </Link>
-          <Link 
-            href="/inventario/ordenes-compra" 
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-50 text-sky-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-sky-100 hover:bg-sky-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
-            title="Órdenes de Compra"
-          >
-            <ShoppingCart size={13} /> Órdenes de Compra
+            <ChefHat size={13} /> {IS_FAZON_MODE ? "Pedido Graciela" : "Consolidado Cocina"}
           </Link>
 
-          <Link 
-            href="/inventario/proyeccion" 
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 text-indigo-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-indigo-100 hover:bg-indigo-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
-            title="Proyección de Insumos"
-          >
-            <Calculator size={13} /> Proyección de Insumos
-          </Link>
+          {IS_FAZON_MODE ? (
+            <>
+              <Link 
+                href="/settings/eventos" 
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-emerald-100 hover:bg-emerald-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                title="Gestión de Eventos"
+              >
+                <CalendarDays size={13} /> Gestión de Eventos
+              </Link>
 
-          <Link 
-            href="/settings/eventos" 
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-emerald-100 hover:bg-emerald-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
-            title="Gestión de Eventos"
-          >
-            <CalendarDays size={13} /> Gestión de Eventos
-          </Link>
+              <Link 
+                href="/ventas-online" 
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-teal-50 text-teal-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-teal-100 hover:bg-teal-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                title="Ventas Online"
+              >
+                <Store size={13} /> Ventas Online
+              </Link>
 
-          <Link 
-            href="/ventas-online" 
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-teal-50 text-teal-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-teal-100 hover:bg-teal-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
-            title="Ventas Online"
-          >
-            <Store size={13} /> Ventas Online
-          </Link>
+              <Link 
+                href="/ventas-evento" 
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 text-amber-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-amber-100 hover:bg-amber-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                title="Ventas por Evento"
+              >
+                <DollarSign size={13} /> Ventas por Evento
+              </Link>
 
-          <Link 
-            href="/ventas-evento" 
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 text-amber-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-amber-100 hover:bg-amber-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
-            title="Ventas por Evento"
-          >
-            <DollarSign size={13} /> Ventas por Evento
-          </Link>
+              <Link 
+                href="/inventario/stock" 
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-50 text-sky-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-sky-100 hover:bg-sky-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                title="Stock de Bebidas"
+              >
+                <Droplets size={13} /> Stock Bebidas
+              </Link>
+
+              {!isCocina && (
+                <Link 
+                  href="/finanzas" 
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 text-indigo-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-indigo-100 hover:bg-indigo-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                  title="Caja Simplificada"
+                >
+                  <Wallet size={13} /> Caja
+                </Link>
+              )}
+            </>
+          ) : (
+            <>
+              <Link 
+                href="/inventario/ordenes-compra" 
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-50 text-sky-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-sky-100 hover:bg-sky-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                title="Órdenes de Compra"
+              >
+                <ShoppingCart size={13} /> Órdenes de Compra
+              </Link>
+
+              <Link 
+                href="/inventario/proyeccion" 
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 text-indigo-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-indigo-100 hover:bg-indigo-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                title="Proyección de Insumos"
+              >
+                <Calculator size={13} /> Proyección de Insumos
+              </Link>
+
+              <Link 
+                href="/settings/eventos" 
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-emerald-100 hover:bg-emerald-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                title="Gestión de Eventos"
+              >
+                <CalendarDays size={13} /> Gestión de Eventos
+              </Link>
+
+              <Link 
+                href="/ventas-online" 
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-teal-50 text-teal-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-teal-100 hover:bg-teal-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                title="Ventas Online"
+              >
+                <Store size={13} /> Ventas Online
+              </Link>
+
+              <Link 
+                href="/ventas-evento" 
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 text-amber-700 rounded-xl text-[10px] font-black uppercase tracking-wider border border-amber-100 hover:bg-amber-100 transition-all shadow-2xs shrink-0 whitespace-nowrap"
+                title="Ventas por Evento"
+              >
+                <DollarSign size={13} /> Ventas por Evento
+              </Link>
+            </>
+          )}
 
           {!isCocina && (
             <Link 

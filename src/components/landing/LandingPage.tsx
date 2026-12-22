@@ -33,7 +33,7 @@ import {
 } from 'lucide-react'
 
 // WhatsApp Link Generator
-const WHATSAPP_PHONE = process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || '5491135109772'
+const WHATSAPP_PHONE = '5491151421916'
 const DEFAULT_WA_MESSAGE = 'Hola! Quiero sumar Viandas Regreso a los viajes de mi empresa de traslados/turismo.'
 
 function getWhatsAppUrl(customText?: string) {
@@ -1012,7 +1012,7 @@ export default function LandingPage() {
                 <li className="flex items-center gap-2">
                   <Phone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   <a href={getWhatsAppUrl()} target="_blank" rel="noopener noreferrer" className="hover:text-white transition-colors">
-                    +54 9 11 3510-9772 (WhatsApp)
+                    +54 9 11 5142-1916 (WhatsApp)
                   </a>
                 </li>
                 <li className="flex items-center gap-2">

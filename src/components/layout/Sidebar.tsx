@@ -40,11 +40,15 @@ import {
   ShieldCheck,
   Sliders,
   Utensils,
-  PanelLeftClose
+  PanelLeftClose,
+  Archive,
+  Droplets,
+  Trophy
 } from "lucide-react"
 import { useSidebar } from "./SidebarContext"
+import { IS_FAZON_MODE } from "@/lib/business-mode"
 
-const sections = [
+const localSections = [
   {
     title: "Accesos Frecuentes",
     icon: Sparkles,
@@ -119,17 +123,89 @@ const sections = [
   }
 ]
 
+const fazonSections = [
+  {
+    title: "Operación Diaria",
+    icon: Sparkles,
+    items: [
+      { href: "/settings/eventos", label: "Gestión de Eventos", icon: CalendarDays },
+      { href: "/ventas-online", label: "Ventas Online", icon: Store },
+      { href: "/ventas-evento", label: "Ventas por Evento", icon: DollarSign },
+      { href: "/produccion", label: "Pedido Graciela", icon: ChefHat },
+      { href: "/inventario/stock", label: "Stock Bebidas", icon: Droplets },
+    ]
+  },
+  {
+    title: "Clientes y Agencias",
+    icon: Users,
+    items: [
+      { href: "/crm", label: "CRM Comercial", icon: TrendingUp },
+      { href: "/clients", label: "Clientes", icon: Users },
+      { href: "/coordinadores", label: "Coordinadores", icon: User },
+      { href: "/settings/reglas-precios", label: "Reglas de Precios", icon: Tag },
+      { href: "/buses", label: "Flota & Buses", icon: Bus },
+    ]
+  },
+  {
+    title: "Informes y Finanzas",
+    icon: BarChart3,
+    items: [
+      { href: "/informes", label: "Central de Informes", icon: BarChart3 },
+      { href: "/informes/rv-traslados", label: "Comisiones RV", icon: Trophy },
+      { href: "/informes/proyectado-vs-ventas", label: "Proyectado vs Ventas", icon: TrendingUp },
+      { href: "/finanzas", label: "Caja Simplificada", icon: DollarSign },
+      { href: "/informes/flujo-caja", label: "Análisis de Caja", icon: PieChart },
+      { href: "/finanzas/tesoreria", label: "Tesorería", icon: Wallet },
+    ]
+  },
+  {
+    title: "Configuración",
+    icon: Settings,
+    items: [
+      { href: "/settings", label: "Configuración", icon: Sliders },
+    ]
+  },
+  {
+    title: "Histórico / Archivo",
+    icon: Archive,
+    items: [
+      { href: "/reglas-liberados", label: "Reglas Liberados (Legado)", icon: Gift },
+      { href: "/inventario/ordenes-compra", label: "Órdenes de Compra", icon: Truck },
+      { href: "/inventario/proyeccion", label: "Proyección de Insumos", icon: Calculator },
+      { href: "/inventario/recetas", label: "Maestro de Recetas", icon: BookOpen },
+      { href: "/inventario/productos", label: "Productos e Insumos", icon: PackageSearch },
+      { href: "/inventario/proveedores", label: "Proveedores", icon: Truck },
+      { href: "/inventario/catalogo", label: "Catálogo de Productos", icon: Boxes },
+      { href: "/inventario/familias", label: "Familias de Insumos", icon: Layers },
+      { href: "/inventario/rubros-comida", label: "Categorías de Cocina", icon: Utensils },
+      { href: "/inventario/trazabilidad", label: "Auditoría de Stock", icon: ClipboardList },
+      { href: "/inventario/ajustes", label: "Ajustes de Inventario", icon: AlertTriangle },
+      { href: "/finanzas/categorias", label: "Categorías de Gastos", icon: Layers },
+      { href: "/finanzas/iva", label: "Conciliación de IVA", icon: Calculator },
+      { href: "/informes/financieros", label: "Rentabilidad y Costos MP", icon: PieChart },
+      { href: "/rrhh", label: "RRHH (Admin)", icon: ShieldCheck },
+      { href: "/rrhh/portal", label: "RRHH (Portal)", icon: User },
+    ]
+  }
+]
+
+const sections = IS_FAZON_MODE ? fazonSections : localSections
+
 export default function Sidebar() {
   const pathname = usePathname()
-  const [openSections, setOpenSections] = useState<string[]>([
-    'Accesos Frecuentes', 
-    'Clientes', 
-    'Operación de Cocina',
-    'Finanzas e Informes',
-    'Tesorería',
-    'Recursos Humanos',
-    'Configuración'
-  ])
+  const [openSections, setOpenSections] = useState<string[]>(
+    IS_FAZON_MODE
+      ? ['Operación Diaria', 'Clientes y Agencias', 'Informes y Finanzas', 'Configuración']
+      : [
+          'Accesos Frecuentes',
+          'Clientes',
+          'Operación de Cocina',
+          'Finanzas e Informes',
+          'Tesorería',
+          'Recursos Humanos',
+          'Configuración'
+        ]
+  )
   const [role, setRole] = useState<string | null>(null)
   const router = useRouter()
   const supabase = createClient()
